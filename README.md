@@ -1,5 +1,8 @@
 # irdl — IR-MB Terminal Downloader
 
+![irdl preview](assets/preview.png)
+
+
 Lightweight, zero-dependency Python 3 terminal downloader styled with a clean dark/cyan/green palette for Arch Linux & Fish.
 
 ## Features
