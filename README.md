@@ -1,32 +1,45 @@
 # irdl — IR-MB Terminal Downloader
 
-![irdl preview](assets/preview.png)
-
-
-Lightweight, zero-dependency Python 3 terminal downloader styled with a clean dark/cyan/green palette for Arch Linux & Fish.
+A lightweight, zero-dependency Python 3 terminal downloader styled with the **Red Protocol** palette (`#25D8DF` cyan, `#FF3344` red, `#39FF88` green).
 
 ## Features
-- Multi-connection segmented downloads (`-x 4` up to `16`) with automatic single-stream fallback
-- True resume (`.part` + `.irdl.json` per segment)
-- Series auto-grouping (`--series` -> `<Series>/Season XX/`)
-- Multi-file queue (`-j 2`, `-i urls.txt`)
-- Completion sound (`--sound`, `--no-sound`) and desktop notifications (`--notify`)
-- `--sha256` verification, `--limit 2M`, `--skip-existing`, custom headers/referer
+- **Parallel segmented downloads** (`-x 4` default, up to `16`) with automatic fallback to single-stream when `Accept-Ranges: bytes` is unsupported.
+- **True resume** (`Ctrl+C` saves `.part` + `.irdl.json` per segment; rerun the same command to continue).
+- **Live Red Protocol dashboard** with progress bar, speed, ETA, per-segment strip (`■ ▪ ▫`), and multi-file queue (`-j 2`).
+- **Smart filename detection** (`Content-Disposition` / RFC 5987, ignores `?v=...` query params).
+- **Extras:** `--sha256` verification, `--limit 2M` rate limiter, `--skip-existing`, `-i urls.txt` batch queue, `--notify`, `-H` custom headers, `-e` Referer, and `--plain` mode for pipes.
 
-## Install (Arch Linux / Fish)
+## Install on Arch Linux (Fish)
+
+One-line install:
+
+```fish
+curl -fsSL https://raw.githubusercontent.com/Irmb7108/irdl/main/install.sh | bash
+```
+
+Or manually:
+
 ```fish
 mkdir -p ~/.local/bin
 cp irdl ~/.local/bin/irdl
 chmod 755 ~/.local/bin/irdl
 ```
 
-## Fish Shortcuts
-```fish
-function irdlf
-    irdl -x 16 -r 15 -t 45 -d ~/Videos/movie --notify $argv
-end
+Optional fast shortcut (`irdlf` — saves to `~/Downloads` with 8 threads, similar to `moxf`):
 
-function irdls
-    irdl -x 16 -r 15 -t 45 -j 2 -d ~/Videos/movie --series --notify $argv
-end
+```fish
+printf '%s\n' \
+  'function irdlf --description "Fast download to ~/Downloads"' \
+  '    irdl -x 8 -d ~/Downloads --notify $argv' \
+  'end' \
+  > ~/.config/fish/functions/irdlf.fish
+```
+
+## Examples
+
+```fish
+irdl "https://example.com/file.mkv?v=123"
+irdl -x 8 -d ~/Downloads "https://example.com/movie.mkv"
+irdl -i urls.txt -j 3
+irdl --limit 2M --sha256 <hash> "https://example.com/archlinux.iso"
 ```
