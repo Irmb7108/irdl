@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+"""irdl — Fast, lightweight, Red Protocol terminal downloader (Python 3 stdlib)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+VERSION = "1.0.0"
+
+# ── Red Protocol Truecolor ANSI Palette ──────────────────────────────────────
+def _rgb(r: int, g: int, b: int) -> str:
+    return f"\033[38;2;{r};{g};{b}m"
+
+RST = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+
+C_CYAN = _rgb(37, 216, 223)     # #25D8DF
+C_RED = _rgb(255, 51, 68)       # #FF3344
+C_GREEN = _rgb(57, 255, 136)    # #39FF88 (fsociety green)
+C_AMBER = _rgb(255, 190, 72)    # #FFBE48
+C_TEXT = _rgb(216, 234, 238)    # #D8EAEE
+C_MUTED = _rgb(95, 125, 134)    # #5F7D86
+C_BORDER = _rgb(25, 58, 67)     # #193A43
+C_TRACK = _rgb(28, 49, 57)      # #1C3139
+
+USE_COLOR = True
+USE_TTY = True
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def c(code: str, text: str) -> str:
+    return f"{code}{text}{RST}" if USE_COLOR else text
+
+
+def human_bytes(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(num) < 1024.0 or unit == "TB":
+            return f"{num:.1f} {unit}" if unit != "B" else f"{int(num)} B"
+        num /= 1024.0
+    return f"{num:.1f} TB"
+
+
+def human_time(secs: Optional[float]) -> str:
+    if secs is None or secs < 0 or secs > 359999:
+        return "--:--"
+    s = int(round(secs))
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def parse_size(raw: Optional[str]) -> int:
+    if not raw:
+        return 0
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)[bB]?\s*$", raw)
+    if not m:
+        raise argparse.ArgumentTypeError(f"Invalid size/limit: {raw!r} (use e.g. 500K, 2M, 10M)")
+    val = float(m.group(1))
+    mult = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[m.group(2).lower()]
+    return int(val * mult)
+
+
+def truncate_middle(text: str, max_len: int) -> str:
+    if max_len <= 4 or len(text) <= max_len:
+        return text
+    keep = max_len - 1
+    head = int(keep * 0.65)
+    tail = keep - head
+    return f"{text[:head]}…{text[-tail:]}" if tail > 0 else f"{text[:keep]}…"
+
+
+def strip_ansi(text: str) -> str:
+    return re.sub(r"\033\[[0-9;]*m", "", text)
+
+
+def sanitize_filename(name: str) -> str:
+    name = os.path.basename(urllib.parse.unquote(name)).strip()
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    return name or "download.bin"
+
+
+def detect_series_subdir(filename):
+    stem = os.path.splitext(filename)[0]
+    patterns = [
+        r"^(.+?)[\s._-]+(?:s(\d{1,2})[\s._-]*e(\d{1,3}))(?=[\s._-]|$)",
+        r"^(.+?)[\s._-]+(\d{1,2})x(\d{1,3})(?=[\s._-]|$)",
+        r"^(.+?)[\s._-]+(?:ep?(\d{1,3}))(?=[\s._-]|$)",
+    ]
+    for idx, pat in enumerate(patterns):
+        m = re.match(pat, stem, re.IGNORECASE)
+        if not m: continue
+        show = re.sub(r"[._]+", " ", m.group(1)).strip(" -_")
+        show = re.sub(r"\s{2,}", " ", show).strip()
+        if not show: continue
+        if idx in (0, 1): return Path(show) / f"Season {int(m.group(2)):02d}"
+        return Path(show)
+    return None
+
+def filename_from_headers_and_url(headers, final_url: str) -> str:
+    cd = headers.get("Content-Disposition") if headers else None
+    if cd:
+        m = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", cd)
+        if m:
+            return sanitize_filename(m.group(1).strip().strip('"'))
+        m = re.search(r'filename\s*=\s*"([^"]+)"', cd)
+        if m:
+            return sanitize_filename(m.group(1))
+        m = re.search(r"filename\s*=\s*([^;\r\n]+)", cd)
+        if m:
+            return sanitize_filename(m.group(1).strip())
+    parsed = urllib.parse.urlparse(final_url)
+    path_name = os.path.basename(parsed.path.rstrip("/"))
+    if path_name:
+        return sanitize_filename(path_name)
+    return "download.bin"
+
+
+def make_ssl_context(insecure: bool) -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+class RateLimiter:
+    """Thread-safe token bucket limiter (bytes/sec)."""
+
+    def __init__(self, rate_bps: int):
+        self.rate = max(0, rate_bps)
+        self.lock = threading.Lock()
+        self.tokens = float(self.rate)
+        self.last = time.monotonic()
+
+    def consume(self, n: int, stop_event: threading.Event) -> None:
+        if self.rate <= 0 or n <= 0:
+            return
+        remaining = float(n)
+        while remaining > 0 and not stop_event.is_set():
+            with self.lock:
+                now = time.monotonic()
+                elapsed = now - self.last
+                self.last = now
+                self.tokens = min(float(self.rate), self.tokens + elapsed * self.rate)
+                take = min(remaining, self.tokens)
+                if take > 0:
+                    self.tokens -= take
+                    remaining -= take
+                    if remaining <= 0:
+                        return
+                wait = min(0.25, max(0.01, (remaining - self.tokens) / self.rate))
+            stop_event.wait(wait)
+
+
+@dataclass
+class Segment:
+    index: int
+    start: int
+    end: int          # inclusive; -1 for unknown length
+    done: int = 0     # bytes completed inside this segment
+
+    @property
+    def length(self) -> int:
+        return (self.end - self.start + 1) if self.end >= 0 else -1
+
+    @property
+    def finished(self) -> bool:
+        return self.end >= 0 and self.done >= self.length
+
+    def to_dict(self) -> dict:
+        return {"index": self.index, "start": self.start, "end": self.end, "done": self.done}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Segment":
+        return cls(int(d["index"]), int(d["start"]), int(d["end"]), int(d.get("done", 0)))
+
+
+@dataclass
+class TaskState:
+    url: str
+    dest: Path
+    status: str = "queued"   # queued | probing | downloading | paused | verifying | done | skipped | error
+    error: str = ""
+    total: int = -1
+    downloaded: int = 0
+    speed: float = 0.0
+    avg_speed: float = 0.0
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    supports_range: bool = False
+    threads: int = 1
+    host: str = ""
+    resumed: bool = False
+    segments: List[Segment] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    _samples: List[Tuple[float, int]] = field(default_factory=list)
+
+    def update_speed(self, now: float) -> None:
+        self._samples.append((now, self.downloaded))
+        cutoff = now - 2.5
+        while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+            self._samples.pop(0)
+        if len(self._samples) >= 2:
+            t0, b0 = self._samples[0]
+            dt = now - t0
+            if dt > 0.05:
+                self.speed = max(0.0, (self.downloaded - b0) / dt)
+        elapsed = now - self.started_at if self.started_at else 0.0
+        if elapsed > 0.1:
+            self.avg_speed = max(0.0, self.downloaded / elapsed)
+
+    def eta(self) -> Optional[float]:
+        if self.total <= 0:
+            return None
+        left = max(0, self.total - self.downloaded)
+        spd = self.speed if self.speed > 1024 else self.avg_speed
+        if spd <= 0:
+            return None
+        return left / spd
+
+    def pct(self) -> float:
+        if self.total > 0:
+            return min(100.0, (self.downloaded / self.total) * 100.0)
+        return 0.0
+
+
+def build_request(url: str, headers: Dict[str, str], method: str = "GET", byte_range: Optional[Tuple[int, int]] = None):
+    req = urllib.request.Request(url, method=method)
+    for k, v in headers.items():
+        req.add_header(k, v)
+    if byte_range is not None:
+        s, e = byte_range
+        req.add_header("Range", f"bytes={s}-{e}" if e >= 0 else f"bytes={s}-")
+    return req
+
+
+def probe_url(url: str, headers: Dict[str, str], timeout: float, ssl_ctx: ssl.SSLContext):
+    """Return (final_url, total_size, supports_range, resp_headers)."""
+    # Try HEAD first
+    try:
+        req = build_request(url, headers, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            final_url = resp.geturl()
+            rh = resp.headers
+            cl = rh.get("Content-Length")
+            total = int(cl) if cl and cl.isdigit() else -1
+            accept = (rh.get("Accept-Ranges") or "").lower()
+            supports_range = "bytes" in accept and total > 0
+            return final_url, total, supports_range, rh
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError):
+        pass
+
+    # Fallback: GET with Range: bytes=0-0
+    try:
+        req = build_request(url, headers, method="GET", byte_range=(0, 0))
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            final_url = resp.geturl()
+            rh = resp.headers
+            if resp.status == 206:
+                cr = rh.get("Content-Range", "")
+                m = re.search(r"/(\d+)$", cr)
+                if m:
+                    return final_url, int(m.group(1)), True, rh
+            cl = rh.get("Content-Length")
+            total = int(cl) if cl and cl.isdigit() else -1
+            return final_url, total, False, rh
+    except Exception as exc:
+        raise RuntimeError(f"Probe failed: {exc}") from exc
+
+
+def make_segments(total: int, threads: int, min_chunk: int = 256 * 1024) -> List[Segment]:
+    if total <= 0 or threads <= 1 or total < min_chunk * 2:
+        return [Segment(0, 0, total - 1 if total > 0 else -1)]
+    count = min(threads, max(1, total // min_chunk))
+    base = total // count
+    segs: List[Segment] = []
+    pos = 0
+    for i in range(count):
+        end = (total - 1) if i == count - 1 else (pos + base - 1)
+        segs.append(Segment(i, pos, end))
+        pos = end + 1
+    return segs
+
+
+def save_state(state_path: Path, state: TaskState) -> None:
+    payload = {
+        "url": state.url,
+        "dest": str(state.dest),
+        "total": state.total,
+        "segments": [s.to_dict() for s in state.segments],
+    }
+    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def load_state(state_path: Path, expected_url: str, expected_total: int) -> Optional[List[Segment]]:
+    if not state_path.exists():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if data.get("url") != expected_url:
+            return None
+        if expected_total > 0 and data.get("total") != expected_total:
+            return None
+        segs = [Segment.from_dict(s) for s in data.get("segments", [])]
+        return segs if segs else None
+    except Exception:
+        return None
+
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def send_notify(title: str, body: str) -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "irdl", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+
+def play_sound(sound_path=None):
+    cands = [Path(sound_path).expanduser()] if sound_path else []
+    cands += [
+        Path("/usr/share/sounds/freedesktop/stereo/complete.oga"),
+        Path("/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"),
+        Path("/usr/share/sounds/oxygen/stereo/completion-success.ogg"),
+    ]
+    chosen = next((str(x) for x in cands if x.is_file()), None)
+    if chosen:
+        for cmd in [["pw-play", chosen], ["paplay", chosen], ["mpv", "--no-video", "--really-quiet", chosen], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", chosen]]:
+            if shutil.which(cmd[0]):
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+    sys.stdout.write("\a")
+    sys.stdout.flush()
+
+
+def download_segment(
+    url: str,
+    part_path: Path,
+    seg: Segment,
+    headers: Dict[str, str],
+    timeout: float,
+    retries: int,
+    ssl_ctx: ssl.SSLContext,
+    state: TaskState,
+    state_path: Path,
+    state_save_lock: threading.Lock,
+    last_save: List[float],
+    limiter: RateLimiter,
+    stop_event: threading.Event,
+    use_range: bool,
+) -> None:
+    if seg.finished:
+        return
+    chunk_size = 64 * 1024
+    attempt = 0
+
+    while True:
+        if stop_event.is_set():
+            return
+        try:
+            start_pos = seg.start + seg.done
+            byte_range = (start_pos, seg.end) if use_range else None
+            req = build_request(url, headers, method="GET", byte_range=byte_range)
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+                # If server ignored Range and returned 200, restart this single stream cleanly
+                if use_range and start_pos > 0 and resp.status == 200:
+                    if len(state.segments) > 1:
+                        raise RuntimeError("Server ignored Range header during segmented download")
+                    with state.lock:
+                        state.downloaded -= seg.done
+                        seg.done = 0
+                    start_pos = 0
+
+                mode = "r+b" if part_path.exists() else "wb"
+                with part_path.open(mode) as fh:
+                    if use_range or start_pos > 0:
+                        fh.seek(start_pos)
+                    while not stop_event.is_set():
+                        data = resp.read(chunk_size)
+                        if not data:
+                            break
+                        if seg.end >= 0:
+                            remaining = seg.length - seg.done
+                            if remaining <= 0:
+                                break
+                            if len(data) > remaining:
+                                data = data[:remaining]
+                        limiter.consume(len(data), stop_event)
+                        if stop_event.is_set():
+                            break
+                        fh.write(data)
+                        n = len(data)
+                        with state.lock:
+                            seg.done += n
+                            state.downloaded += n
+                        now = time.monotonic()
+                        if use_range and now - last_save[0] >= 1.0:
+                            with state_save_lock:
+                                if now - last_save[0] >= 1.0:
+                                    last_save[0] = now
+                                    save_state(state_path, state)
+                if stop_event.is_set():
+                    return
+                if seg.end >= 0 and not seg.finished:
+                    raise RuntimeError(f"Short read on segment {seg.index} ({seg.done}/{seg.length})")
+                return
+        except Exception as exc:
+            attempt += 1
+            if stop_event.is_set() or attempt > retries:
+                raise RuntimeError(f"{exc}") from exc
+            backoff = min(6.0, 0.7 * (2 ** (attempt - 1)))
+            stop_event.wait(backoff)
+
+
+def run_task(
+    state: TaskState,
+    out_dir: Path,
+    explicit_output: Optional[str],
+    threads: int,
+    headers: Dict[str, str],
+    timeout: float,
+    retries: int,
+    ssl_ctx: ssl.SSLContext,
+    resume: bool,
+    skip_existing: bool,
+    limit_bps: int,
+    expected_sha256: Optional[str],
+    notify: bool,
+    series_mode: bool,
+    stop_event: threading.Event,
+) -> TaskState:
+    state.status = "probing"
+    state.host = urllib.parse.urlparse(state.url).netloc
+    state.started_at = time.monotonic()
+
+    try:
+        final_url, total, supports_range, rh = probe_url(state.url, headers, timeout, ssl_ctx)
+        fname = sanitize_filename(explicit_output) if explicit_output else filename_from_headers_and_url(rh, final_url)
+        target_dir = out_dir
+        if series_mode:
+            sub = detect_series_subdir(fname)
+            if sub is not None:
+                target_dir = out_dir / sub
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / fname
+        state.dest = dest
+        state.total = total
+        state.supports_range = supports_range
+        state.host = urllib.parse.urlparse(final_url).netloc
+
+        if skip_existing and dest.exists() and (total <= 0 or dest.stat().st_size == total):
+            state.downloaded = dest.stat().st_size
+            state.status = "skipped"
+            state.finished_at = time.monotonic()
+            return state
+
+        part_path = dest.with_name(dest.name + ".part")
+        state_path = dest.with_name(dest.name + ".irdl.json")
+
+        segs: Optional[List[Segment]] = None
+        if resume and supports_range and part_path.exists():
+            segs = load_state(state_path, state.url, total)
+            if segs:
+                state.resumed = True
+
+        if segs is None:
+            segs = make_segments(total, threads if supports_range else 1)
+            if part_path.exists() and not state.resumed:
+                part_path.unlink(missing_ok=True)
+            if total > 0 and supports_range:
+                with part_path.open("wb") as fh:
+                    fh.truncate(total)
+            elif total == 0:
+                dest.write_bytes(b"")
+                state.status = "done"
+                state.finished_at = time.monotonic()
+                return state
+
+        state.segments = segs
+        state.threads = len(segs)
+        state.downloaded = sum(s.done for s in segs)
+        state.status = "downloading"
+
+        if supports_range:
+            save_state(state_path, state)
+
+        limiter = RateLimiter(limit_bps)
+        save_lock = threading.Lock()
+        last_save = [time.monotonic()]
+
+        if len(segs) == 1:
+            download_segment(
+                final_url, part_path, segs[0], headers, timeout, retries, ssl_ctx,
+                state, state_path, save_lock, last_save, limiter, stop_event, supports_range,
+            )
+        else:
+            with ThreadPoolExecutor(max_workers=len(segs)) as pool:
+                futs = [
+                    pool.submit(
+                        download_segment,
+                        final_url, part_path, s, headers, timeout, retries, ssl_ctx,
+                        state, state_path, save_lock, last_save, limiter, stop_event, True,
+                    )
+                    for s in segs
+                ]
+                for fut in as_completed(futs):
+                    fut.result()
+
+        if stop_event.is_set():
+            if supports_range:
+                save_state(state_path, state)
+            state.status = "paused"
+            state.finished_at = time.monotonic()
+            return state
+
+        if expected_sha256:
+            state.status = "verifying"
+            digest = compute_sha256(part_path)
+            if digest.lower() != expected_sha256.lower().strip():
+                raise RuntimeError(f"SHA-256 mismatch (got {digest[:12]}…)")
+
+        os.replace(part_path, dest)
+        state_path.unlink(missing_ok=True)
+        state.status = "done"
+        state.finished_at = time.monotonic()
+        elapsed = max(0.05, state.finished_at - state.started_at)
+        state.avg_speed = state.downloaded / elapsed
+        if notify:
+            send_notify("Download complete", f"{dest.name} · {human_bytes(state.downloaded)}")
+        return state
+
+    except Exception as exc:
+        state.status = "error"
+        state.error = str(exc)
+        state.finished_at = time.monotonic()
+        if notify:
+            send_notify("Download failed", f"{state.dest.name if state.dest else state.url}: {exc}")
+        return state
+
+
+# ── Red Protocol Live Renderer ───────────────────────────────────────────────
+def make_bar(pct: float, width: int, done: bool = False) -> str:
+    width = max(10, width)
+    filled_f = (max(0.0, min(100.0, pct)) / 100.0) * width
+    full = int(filled_f)
+    rem = filled_f - full
+    empty = width - full
+    fill_color = C_GREEN if done else C_CYAN
+    head = ""
+    if not done and empty > 0 and rem >= 0.35:
+        head = c(C_RED, "╸")
+        empty -= 1
+    return c(fill_color, "━" * full) + head + c(C_TRACK, "─" * empty)
+
+
+def make_seg_strip(segs: List[Segment]) -> str:
+    if len(segs) <= 1:
+        return ""
+    out = []
+    for s in segs:
+        if s.finished:
+            out.append(c(C_GREEN, "■"))
+        elif s.done > 0:
+            out.append(c(C_CYAN, "▪"))
+        else:
+            out.append(c(C_TRACK, "▫"))
+    return " ".join(out)
+
+
+def render_dashboard(states: List[TaskState], cols: int, start_time: float, frame: int) -> List[str]:
+    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    spin = spinner[frame % len(spinner)]
+    box_w = max(56, min(cols, 108))
+    inner_w = box_w - 4
+
+    done_n = sum(1 for s in states if s.status in ("done", "skipped"))
+    err_n = sum(1 for s in states if s.status == "error")
+    total_spd = sum(s.speed for s in states if s.status == "downloading")
+    elapsed = time.monotonic() - start_time
+
+    title = f"IR-MB DL v{VERSION} "
+    icon_prefix = "󰇚 "
+    meta = f" {done_n}/{len(states)} "
+    if total_spd > 0:
+        meta = f" {human_bytes(total_spd)}/s · {done_n}/{len(states)} "
+    left_seg = f" {icon_prefix}"
+    dash_len = max(2, box_w - 2 - 1 - len(left_seg) - len(title) - len(meta))
+    top = (
+        c(C_BORDER, "╭─")
+        + c(C_CYAN, left_seg)
+        + c(BOLD + C_GREEN, title)
+        + c(C_BORDER, "─" * dash_len)
+        + c(C_CYAN, meta)
+        + c(C_BORDER, "╮")
+    )
+
+    lines = [top]
+    for st in states:
+        with st.lock:
+            status = st.status
+            name = st.dest.name if st.dest and st.dest.name else os.path.basename(urllib.parse.urlparse(st.url).path) or st.url
+            pct = st.pct()
+            dl = st.downloaded
+            tot = st.total
+            spd = st.speed
+            avg = st.avg_speed
+            eta = st.eta()
+            thr = st.threads
+            segs = list(st.segments)
+            err = st.error
+            resumed = st.resumed
+
+        if status == "done":
+            dur = max(0.05, st.finished_at - st.started_at)
+            right = f"{human_bytes(dl)} · {human_bytes(avg)}/s · {human_time(dur)}"
+            left_max = max(16, inner_w - len(right) - 4)
+            fn = truncate_middle(name, left_max)
+            row = f"{c(C_GREEN, '✔')} {c(C_TEXT, fn)}"
+            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
+            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_MUTED, right) + c(C_BORDER, " │"))
+        elif status == "skipped":
+            right = f"skipped · {human_bytes(dl)}"
+            fn = truncate_middle(name, max(16, inner_w - len(right) - 4))
+            row = f"{c(C_AMBER, '↷')} {c(C_MUTED, fn)}"
+            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
+            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_MUTED, right) + c(C_BORDER, " │"))
+        elif status == "paused":
+            right = f"paused · {pct:4.1f}% · {human_bytes(dl)}"
+            fn = truncate_middle(name, max(16, inner_w - len(right) - 4))
+            row = f"{c(C_AMBER, '⏸')} {c(C_TEXT, fn)}"
+            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
+            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_AMBER, right) + c(C_BORDER, " │"))
+        elif status == "error":
+            right = truncate_middle(err or "error", max(18, inner_w // 2))
+            fn = truncate_middle(name, max(14, inner_w - len(right) - 5))
+            row = f"{c(C_RED, '✖')} {c(C_TEXT, fn)}"
+            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
+            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_RED, right) + c(C_BORDER, " │"))
+        elif status == "queued":
+            fn = truncate_middle(name, max(18, inner_w - 14))
+            row = f"{c(C_MUTED, '·')} {c(C_MUTED, fn)}"
+            pad = max(1, inner_w - len(strip_ansi(row)) - 6)
+            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_MUTED, "queued") + c(C_BORDER, " │"))
+        elif status in ("probing", "verifying"):
+            tag = "probing…" if status == "probing" else "sha256…"
+            fn = truncate_middle(name, max(18, inner_w - len(tag) - 5))
+            row = f"{c(C_CYAN, spin)} {c(C_TEXT, fn)}"
+            pad = max(1, inner_w - len(strip_ansi(row)) - len(tag))
+            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_CYAN, tag) + c(C_BORDER, " │"))
+        else:
+            # Active download: 2 crisp lines (name + meta, progress bar + speed/ETA)
+            tag_parts = []
+            if thr > 1:
+                tag_parts.append(f"{thr}x")
+            if resumed:
+                tag_parts.append("resumed")
+            tag = " · ".join(tag_parts)
+            fn = truncate_middle(name, max(18, inner_w - len(tag) - 5))
+            row1 = f"{c(C_CYAN, spin)} {c(BOLD + C_TEXT, fn)}"
+            pad1 = max(1, inner_w - len(strip_ansi(row1)) - len(tag))
+            lines.append(c(C_BORDER, "│ ") + row1 + " " * pad1 + c(C_CYAN, tag) + c(C_BORDER, " │"))
+
+            sz_str = f"{human_bytes(dl)}/{human_bytes(tot)}" if tot > 0 else human_bytes(dl)
+            stats = f"{pct:5.1f}%  {sz_str}  {human_bytes(spd)}/s  ETA {human_time(eta)}" if tot > 0 else f"{sz_str}  {human_bytes(spd)}/s"
+            bar_w = max(14, inner_w - len(stats) - 2)
+            bar = make_bar(pct if tot > 0 else ((frame * 7) % 100), bar_w)
+            row2 = f"{bar}  {c(C_TEXT, stats)}"
+            pad2 = max(0, inner_w - len(strip_ansi(row2)))
+            lines.append(c(C_BORDER, "│ ") + row2 + " " * pad2 + c(C_BORDER, " │"))
+
+            if len(segs) > 1:
+                strip = make_seg_strip(segs)
+                host_str = truncate_middle(st.host, max(12, inner_w - len(strip_ansi(strip)) - 6))
+                row3 = f"{c(C_MUTED, 'seg ')} {strip}"
+                pad3 = max(1, inner_w - len(strip_ansi(row3)) - len(host_str))
+                lines.append(c(C_BORDER, "│ ") + row3 + " " * pad3 + c(C_MUTED, host_str) + c(C_BORDER, " │"))
+
+    foot = f" elapsed {human_time(elapsed)} "
+    if err_n:
+        foot = f" {err_n} failed · elapsed {human_time(elapsed)} "
+    fdash = max(2, box_w - 2 - len(foot))
+    lines.append(c(C_BORDER, "╰" + "─" * fdash) + c(C_MUTED if not err_n else C_RED, foot) + c(C_BORDER, "╯"))
+    return lines
+
+
+def load_urls(args: argparse.Namespace) -> List[str]:
+    urls: List[str] = list(args.urls)
+    if args.input:
+        p = Path(args.input).expanduser()
+        if not p.exists():
+            print(f"Error: input file not found: {p}", file=sys.stderr)
+            sys.exit(1)
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                urls.append(line)
+    return urls
+
+
+def parse_headers(args: argparse.Namespace) -> Dict[str, str]:
+    headers = {"User-Agent": args.user_agent or DEFAULT_UA}
+    if args.referer:
+        headers["Referer"] = args.referer
+    for h in args.header or []:
+        if ":" in h:
+            k, v = h.split(":", 1)
+            headers[k.strip()] = v.strip()
+    return headers
+
+
+def main() -> int:
+    global USE_COLOR, USE_TTY
+
+    parser = argparse.ArgumentParser(
+        prog="irdl",
+        description="Fast, lightweight, Red Protocol terminal downloader (zero dependencies).",
+    )
+    parser.add_argument("urls", nargs="*", help="One or more HTTP/HTTPS URLs to download")
+    parser.add_argument("-i", "--input", help="Read URLs from a text file (one per line)")
+    parser.add_argument("-o", "--output", help="Custom output filename (single URL only)")
+    parser.add_argument("-d", "--dir", default=".", help="Output directory (default: current dir)")
+    parser.add_argument("-x", "--threads", type=int, default=4, help="Parallel segments per file (1-16, default: 4)")
+    parser.add_argument("-j", "--jobs", type=int, default=2, help="Concurrent file downloads (default: 2)")
+    parser.add_argument("-r", "--retries", type=int, default=3, help="Retries per segment (default: 3)")
+    parser.add_argument("-t", "--timeout", type=float, default=25.0, help="Socket timeout in seconds (default: 25)")
+    parser.add_argument("-H", "--header", action="append", help="Custom header, e.g. 'Authorization: Bearer ...'")
+    parser.add_argument("-e", "--referer", help="HTTP Referer header")
+    parser.add_argument("-A", "--user-agent", help="Custom User-Agent")
+    parser.add_argument("--limit", type=parse_size, default=0, help="Speed limit per file, e.g. 500K, 2M")
+    parser.add_argument("--sha256", help="Verify SHA-256 checksum after download (single URL only)")
+    parser.add_argument("--no-resume", action="store_true", help="Disable resuming partial downloads")
+    parser.add_argument("--series", action="store_true", help="Group series episodes")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip files that already exist with matching size")
+    parser.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification")
+    parser.add_argument("--sound", help="Custom sound file")
+    parser.add_argument("--no-sound", action="store_true", help="Mute completion sound")
+    parser.add_argument("--notify", action="store_true", help="Send desktop notification on completion")
+    parser.add_argument("--plain", action="store_true", help="Plain output without live ANSI redraw")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    parser.add_argument("-v", "--version", action="version", version=f"irdl {VERSION}")
+    args = parser.parse_args()
+
+    USE_TTY = sys.stdout.isatty() and not args.plain
+    USE_COLOR = (not args.no_color) and sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+    urls = load_urls(args)
+    if not urls:
+        parser.print_help()
+        return 1
+
+    if args.output and len(urls) > 1:
+        print("Error: -o/--output can only be used with a single URL", file=sys.stderr)
+        return 1
+    if args.sha256 and len(urls) > 1:
+        print("Error: --sha256 can only be used with a single URL", file=sys.stderr)
+        return 1
+
+    threads = max(1, min(16, args.threads))
+    jobs = max(1, min(8, args.jobs))
+    out_dir = Path(args.dir).expanduser()
+    headers = parse_headers(args)
+    ssl_ctx = make_ssl_context(args.insecure)
+
+    stop_event = threading.Event()
+    states = [TaskState(url=u, dest=out_dir / sanitize_filename(os.path.basename(urllib.parse.urlparse(u).path) or "download.bin")) for u in urls]
+
+    def handle_sigint(_sig, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, handle_sigint)
+
+    start_time = time.monotonic()
+
+    def worker(idx: int) -> TaskState:
+        st = states[idx]
+        return run_task(
+            state=st,
+            out_dir=out_dir,
+            explicit_output=args.output if len(urls) == 1 else None,
+            threads=threads,
+            headers=headers,
+            timeout=args.timeout,
+            retries=args.retries,
+            ssl_ctx=ssl_ctx,
+            resume=not args.no_resume,
+            skip_existing=args.skip_existing,
+            limit_bps=args.limit,
+            expected_sha256=args.sha256 if len(urls) == 1 else None,
+            notify=args.notify,
+            series_mode=args.series,
+            stop_event=stop_event,
+        )
+
+    prev_lines = 0
+    frame = 0
+
+    def draw(final: bool = False) -> None:
+        nonlocal prev_lines, frame
+        if not USE_TTY:
+            return
+        cols = shutil.get_terminal_size((80, 24)).columns
+        lines = render_dashboard(states, cols, start_time, frame)
+        frame += 1
+        if prev_lines > 0:
+            sys.stdout.write(f"\033[{prev_lines}F")
+        for line in lines:
+            sys.stdout.write("\033[2K" + line + "\n")
+        if prev_lines > len(lines):
+            for _ in range(prev_lines - len(lines)):
+                sys.stdout.write("\033[2K\n")
+            sys.stdout.write(f"\033[{prev_lines - len(lines)}F")
+        sys.stdout.flush()
+        prev_lines = len(lines)
+
+    if USE_TTY:
+        sys.stdout.write("\033[?25l")
+        sys.stdout.flush()
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(urls))) as pool:
+            futs = [pool.submit(worker, i) for i in range(len(urls))]
+            while True:
+                now = time.monotonic()
+                for st in states:
+                    if st.status == "downloading":
+                        with st.lock:
+                            st.update_speed(now)
+                if USE_TTY:
+                    draw()
+                if all(f.done() for f in futs):
+                    break
+                time.sleep(0.12)
+            for f in futs:
+                f.result()
+        if USE_TTY:
+            draw(final=True)
+    finally:
+        if USE_TTY:
+            sys.stdout.write("\033[?25h")
+            sys.stdout.flush()
+
+    if not USE_TTY:
+        for st in states:
+            if st.status == "done":
+                print(f"OK   {st.dest} ({human_bytes(st.downloaded)}, {human_bytes(st.avg_speed)}/s)")
+            elif st.status == "skipped":
+                print(f"SKIP {st.dest} ({human_bytes(st.downloaded)})")
+            elif st.status == "paused":
+                print(f"STOP {st.dest} ({st.pct():.1f}% saved for resume)")
+            else:
+                print(f"ERR  {st.dest}: {st.error}", file=sys.stderr)
+
+    if stop_event.is_set():
+        return 130
+    if not args.no_sound and any(x.status == "done" for x in states):
+        play_sound(args.sound)
+    return 1 if any(s.status == "error" for s in states) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
