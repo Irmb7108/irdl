@@ -1,5 +1,5 @@
 # irdl — IR-MB Terminal Downloader
-n<p align="center"><img src="assets/preview.png" width="760" alt="irdl preview" /></p>
+<p align="center"><img src="assets/preview.png" width="760" alt="irdl preview" /></p>
 
 A lightweight, zero-dependency Python 3 terminal downloader styled with the **Red Protocol** palette (`#25D8DF` cyan, `#FF3344` red, `#39FF88` green).
 
