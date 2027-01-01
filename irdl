@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -15,15 +16,24 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+
+CHUNK_SIZE = 256 * 1024
+MIN_SEGMENT = 256 * 1024         # smallest segment in the initial split
+MIN_SPLIT = 1024 * 1024          # a running segment is only split into halves this big
+STATE_SAVE_INTERVAL = 1.0
+STOP_GRACE = 1.5                 # seconds to wait for blocked sockets after Ctrl+C
+MAX_NAME_BYTES = 235             # leaves room for ".irdl.json.tmp" under the 255-byte limit
+SENSITIVE_HEADERS = ("authorization", "cookie", "proxy-authorization")
 
 # ── Red Protocol Truecolor ANSI Palette ──────────────────────────────────────
 def _rgb(r: int, g: int, b: int) -> str:
@@ -49,6 +59,18 @@ DEFAULT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+class FatalError(Exception):
+    """Retrying cannot help (404, disk full, bad certificate, ...)."""
+
+
+class RestartError(Exception):
+    """Bytes on disk cannot be continued; the file must start over."""
+
+    def __init__(self, message: str, single_stream: bool):
+        super().__init__(message)
+        self.single_stream = single_stream
 
 
 def c(code: str, text: str) -> str:
@@ -85,23 +107,83 @@ def parse_size(raw: Optional[str]) -> int:
     return int(val * mult)
 
 
-def truncate_middle(text: str, max_len: int) -> str:
-    if max_len <= 4 or len(text) <= max_len:
+def parse_sha256(raw: str) -> str:
+    value = raw.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError("SHA-256 must be 64 hexadecimal characters")
+    return value
+
+
+# ── Text measurement (terminal cells, not code points) ───────────────────────
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def char_width(ch: str) -> int:
+    if ch < "\u0300":
+        return 1
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_width(text: str) -> int:
+    return sum(char_width(ch) for ch in ANSI_RE.sub("", text))
+
+
+def take_width(text: str, width: int) -> str:
+    """Longest prefix of plain text that fits in `width` cells."""
+    used = 0
+    for i, ch in enumerate(text):
+        used += char_width(ch)
+        if used > width:
+            return text[:i]
+    return text
+
+
+def truncate_middle(text: str, max_width: int) -> str:
+    if text_width(text) <= max_width:
         return text
-    keep = max_len - 1
-    head = int(keep * 0.65)
-    tail = keep - head
-    return f"{text[:head]}…{text[-tail:]}" if tail > 0 else f"{text[:keep]}…"
+    if max_width <= 4:
+        return take_width(text, max(0, max_width))
+    head = int((max_width - 1) * 0.65)
+    tail = max_width - 1 - head
+    return take_width(text, head) + "…" + take_width(text[::-1], tail)[::-1]
 
 
-def strip_ansi(text: str) -> str:
-    return re.sub(r"\033\[[0-9;]*m", "", text)
+def clip_ansi(text: str, width: int) -> str:
+    """Cut coloured text to `width` cells without breaking escape sequences."""
+    if text_width(text) <= width:
+        return text
+    out: List[str] = []
+    pos = 0
+    for m in list(ANSI_RE.finditer(text)) + [None]:
+        plain = text[pos:m.start() if m else len(text)]
+        piece = take_width(plain, width)
+        out.append(piece)
+        width -= text_width(piece)
+        if m is None or piece != plain:
+            break
+        out.append(m.group(0))
+        pos = m.end()
+    return "".join(out) + (RST if USE_COLOR else "")
 
 
+# ── Names and URLs ───────────────────────────────────────────────────────────
 def sanitize_filename(name: str) -> str:
-    name = os.path.basename(urllib.parse.unquote(name)).strip()
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
-    return name or "download.bin"
+    """Make one safe path component; `name` is already percent-decoded."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    # Control characters and bidi overrides can spoof names or drive the terminal
+    name = re.sub(r'[<>:"|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', "_", name)
+    name = name.strip().rstrip(". ")
+    if not name:
+        return "download.bin"
+    if len(name.encode("utf-8", "replace")) > MAX_NAME_BYTES:
+        stem, ext = os.path.splitext(name)
+        if len(ext.encode("utf-8", "replace")) > 20:
+            stem, ext = name, ""
+        room = MAX_NAME_BYTES - len(ext.encode("utf-8", "replace"))
+        name = stem.encode("utf-8", "replace")[:room].decode("utf-8", "ignore") + ext
+    return name
 
 
 def detect_series_subdir(filename: str) -> Optional[Path]:
@@ -131,23 +213,73 @@ def detect_series_subdir(filename: str) -> Optional[Path]:
     return None
 
 
-def filename_from_headers_and_url(headers, final_url: str) -> str:
-    cd = headers.get("Content-Disposition") if headers else None
-    if cd:
-        m = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", cd)
-        if m:
-            return sanitize_filename(m.group(1).strip().strip('"'))
-        m = re.search(r'filename\s*=\s*"([^"]+)"', cd)
-        if m:
-            return sanitize_filename(m.group(1))
-        m = re.search(r"filename\s*=\s*([^;\r\n]+)", cd)
-        if m:
-            return sanitize_filename(m.group(1).strip())
-    parsed = urllib.parse.urlparse(final_url)
-    path_name = os.path.basename(parsed.path.rstrip("/"))
-    if path_name:
-        return sanitize_filename(path_name)
-    return "download.bin"
+def filename_from_url(url: str) -> str:
+    path = urllib.parse.urlsplit(url).path.rstrip("/")
+    return sanitize_filename(urllib.parse.unquote(path.rsplit("/", 1)[-1]))
+
+
+def filename_from_response(headers, final_url: str) -> str:
+    cd = headers.get("Content-Disposition") or ""
+    m = re.search(r"filename\*\s*=\s*\"?([\w-]+)'[^']*'([^;\"\r\n]+)", cd, re.IGNORECASE)
+    if m:
+        try:
+            return sanitize_filename(urllib.parse.unquote(m.group(2).strip(), encoding=m.group(1)))
+        except LookupError:
+            pass
+    m = re.search(r'filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\r\n]+))', cd, re.IGNORECASE)
+    if m:
+        raw = m.group(2) if m.group(1) is None else re.sub(r'\\(["\\])', r"\1", m.group(1))
+        try:
+            # http.client decodes headers as latin-1, but servers often send raw UTF-8
+            raw = raw.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            pass
+        if raw.strip():
+            return sanitize_filename(urllib.parse.unquote(raw.strip()))
+    return filename_from_url(final_url)
+
+
+def normalize_url(raw: str) -> str:
+    """Validate the scheme and percent-encode spaces / non-ASCII characters."""
+    parts = urllib.parse.urlsplit(raw.strip())
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"not an http(s) URL: {raw}")
+    netloc = parts.netloc
+    if not netloc.isascii():
+        netloc = parts.hostname.encode("idna").decode("ascii")
+        if parts.port:
+            netloc += f":{parts.port}"
+    safe = "%/:=&?~+!$,;'@()*[]"
+    return urllib.parse.urlunsplit((
+        parts.scheme.lower(), netloc,
+        urllib.parse.quote(parts.path, safe=safe),
+        urllib.parse.quote(parts.query, safe=safe), "",
+    ))
+
+
+# ── HTTP ─────────────────────────────────────────────────────────────────────
+def may_share_credentials(src: str, dst: str) -> bool:
+    """True for the same origin, or a plain http -> https upgrade of the same host."""
+    a, b = urllib.parse.urlsplit(src), urllib.parse.urlsplit(dst)
+    default = {"http": 80, "https": 443}
+    pa, pb = a.port or default.get(a.scheme), b.port or default.get(b.scheme)
+    if a.hostname != b.hostname:
+        return False
+    return (a.scheme, pa) == (b.scheme, pb) or (a.scheme, pa, b.scheme, pb) == ("http", 80, "https", 443)
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward credentials to another origin, never leave http(s)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+            raise FatalError("redirect to a non-http(s) address refused")
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not may_share_credentials(req.full_url, newurl):
+            for name in list(new.headers):
+                if name.lower() in SENSITIVE_HEADERS:
+                    del new.headers[name]
+        return new
 
 
 def make_ssl_context(insecure: bool) -> ssl.SSLContext:
@@ -158,35 +290,135 @@ def make_ssl_context(insecure: bool) -> ssl.SSLContext:
     return ctx
 
 
+@dataclass
+class HttpClient:
+    opener: urllib.request.OpenerDirector
+    headers: Dict[str, str]
+    timeout: float
+    retries: int
+
+    def open(self, url: str, origin: str, start: Optional[int] = None, end: int = -1):
+        """GET `url`; credentials are only sent if it belongs to `origin`."""
+        req = urllib.request.Request(url)
+        trusted = may_share_credentials(origin, url)
+        for k, v in self.headers.items():
+            if trusted or k.lower() not in SENSITIVE_HEADERS:
+                req.add_header(k, v)
+        # Byte offsets only make sense on the raw, uncompressed file
+        req.add_header("Accept-Encoding", "identity")
+        if start is not None:
+            req.add_header("Range", f"bytes={start}-{end if end >= 0 else ''}")
+        return self.opener.open(req, timeout=self.timeout)
+
+
+def is_permanent(exc: Exception) -> bool:
+    if isinstance(exc, FatalError):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return 400 <= exc.code < 500 and exc.code not in (408, 425, 429)
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, ssl.SSLCertVerificationError)
+    return not isinstance(exc, (OSError, http.client.HTTPException))
+
+
+def describe_error(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code} {exc.reason}"
+    if isinstance(exc, urllib.error.URLError):
+        return str(exc.reason)
+    return str(exc) or type(exc).__name__
+
+
+def retry_delay(exc: Exception, attempt: int) -> float:
+    if isinstance(exc, urllib.error.HTTPError):
+        after = (exc.headers.get("Retry-After") or "") if exc.headers else ""
+        if after.isdigit():
+            return min(60.0, float(after))
+    return min(6.0, 0.7 * (2 ** (attempt - 1)))
+
+
+@dataclass
+class RemoteFile:
+    url: str
+    total: int               # -1 when unknown
+    ranges: bool
+    headers: http.client.HTTPMessage
+
+    @property
+    def etag(self) -> str:
+        return self.headers.get("ETag") or ""
+
+    @property
+    def modified(self) -> str:
+        return self.headers.get("Last-Modified") or ""
+
+
+def probe(client: HttpClient, url: str, stop: threading.Event) -> RemoteFile:
+    """Ask for one byte: unlike HEAD, this shows what a real ranged GET will do."""
+    attempt = 0
+    use_range = True
+    while True:
+        try:
+            with client.open(url, url, 0 if use_range else None, 0) as resp:
+                rh = resp.headers
+                if resp.status == 206:
+                    m = re.search(r"/(\d+)\s*$", rh.get("Content-Range", ""))
+                    if m:
+                        return RemoteFile(resp.geturl(), int(m.group(1)), True, rh)
+                    use_range = False
+                    continue
+                return RemoteFile(resp.geturl(), content_length(rh), False, rh)
+        except Exception as exc:
+            if use_range and isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403, 416, 501):
+                use_range = False    # empty file, or a server that rejects Range outright
+                continue
+            attempt += 1
+            if stop.is_set() or is_permanent(exc) or attempt > client.retries:
+                raise
+            stop.wait(retry_delay(exc, attempt))
+
+
+def content_length(headers) -> int:
+    raw = headers.get("Content-Length") or ""
+    return int(raw) if raw.isdigit() else -1
+
+
+def same_version(etag_a: str, mod_a: str, etag_b: str, mod_b: str) -> bool:
+    """Mirrors may disagree on ETag for one file, so a matching date also counts."""
+    if etag_a and etag_b and etag_a == etag_b:
+        return True
+    if mod_a and mod_b:
+        return mod_a == mod_b
+    return not (etag_a and etag_b)
+
+
 class RateLimiter:
-    """Thread-safe token bucket limiter (bytes/sec)."""
+    """Thread-safe token bucket limiter (bytes/sec) with a short burst."""
 
     def __init__(self, rate_bps: int):
         self.rate = max(0, rate_bps)
+        self.burst = self.rate * 0.2
         self.lock = threading.Lock()
-        self.tokens = float(self.rate)
+        self.tokens = 0.0
         self.last = time.monotonic()
 
-    def consume(self, n: int, stop_event: threading.Event) -> None:
-        if self.rate <= 0 or n <= 0:
+    def consume(self, n: int, stop: threading.Event) -> None:
+        if self.rate <= 0:
             return
         remaining = float(n)
-        while remaining > 0 and not stop_event.is_set():
+        while remaining > 0 and not stop.is_set():
             with self.lock:
                 now = time.monotonic()
-                elapsed = now - self.last
+                self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
                 self.last = now
-                self.tokens = min(float(self.rate), self.tokens + elapsed * self.rate)
                 take = min(remaining, self.tokens)
-                if take > 0:
-                    self.tokens -= take
-                    remaining -= take
-                    if remaining <= 0:
-                        return
-                wait = min(0.25, max(0.01, (remaining - self.tokens) / self.rate))
-            stop_event.wait(wait)
+                self.tokens -= take
+                remaining -= take
+            if remaining > 0:
+                stop.wait(min(0.1, max(0.005, remaining / self.rate)))
 
 
+# ── Download state ───────────────────────────────────────────────────────────
 @dataclass
 class Segment:
     index: int
@@ -218,6 +450,7 @@ class TaskState:
     error: str = ""
     total: int = -1
     downloaded: int = 0
+    resumed_bytes: int = 0   # already on disk when this run started
     speed: float = 0.0
     avg_speed: float = 0.0
     started_at: float = 0.0
@@ -225,82 +458,37 @@ class TaskState:
     supports_range: bool = False
     threads: int = 1
     host: str = ""
-    resumed: bool = False
+    etag: str = ""
+    modified: str = ""
     segments: List[Segment] = field(default_factory=list)
+    state_path: Optional[Path] = None
+    last_save: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
-    _samples: List[Tuple[float, int]] = field(default_factory=list)
+    save_lock: threading.Lock = field(default_factory=threading.Lock)
+    _samples: Deque[Tuple[float, int]] = field(default_factory=deque)
 
     def update_speed(self, now: float) -> None:
+        if self._samples and self.downloaded < self._samples[-1][1]:
+            self._samples.clear()    # the file started over
         self._samples.append((now, self.downloaded))
-        cutoff = now - 2.5
-        while len(self._samples) > 2 and self._samples[0][0] < cutoff:
-            self._samples.pop(0)
-        if len(self._samples) >= 2:
-            t0, b0 = self._samples[0]
-            dt = now - t0
-            if dt > 0.05:
-                self.speed = max(0.0, (self.downloaded - b0) / dt)
-        elapsed = now - self.started_at if self.started_at else 0.0
-        if elapsed > 0.1:
-            self.avg_speed = max(0.0, self.downloaded / elapsed)
+        while len(self._samples) > 2 and self._samples[0][0] < now - 2.5:
+            self._samples.popleft()
+        t0, b0 = self._samples[0]
+        if now - t0 > 0.05:
+            self.speed = (self.downloaded - b0) / (now - t0)
+        self.update_average(now)
+
+    def update_average(self, now: float) -> None:
+        self.avg_speed = max(0, self.downloaded - self.resumed_bytes) / max(0.05, now - self.started_at)
 
     def eta(self) -> Optional[float]:
         if self.total <= 0:
             return None
-        left = max(0, self.total - self.downloaded)
         spd = self.speed if self.speed > 1024 else self.avg_speed
-        if spd <= 0:
-            return None
-        return left / spd
+        return max(0, self.total - self.downloaded) / spd if spd > 0 else None
 
     def pct(self) -> float:
-        if self.total > 0:
-            return min(100.0, (self.downloaded / self.total) * 100.0)
-        return 0.0
-
-
-def build_request(url: str, headers: Dict[str, str], method: str = "GET", byte_range: Optional[Tuple[int, int]] = None):
-    req = urllib.request.Request(url, method=method)
-    for k, v in headers.items():
-        req.add_header(k, v)
-    if byte_range is not None:
-        s, e = byte_range
-        req.add_header("Range", f"bytes={s}-{e}" if e >= 0 else f"bytes={s}-")
-    return req
-
-
-def probe_url(url: str, headers: Dict[str, str], timeout: float, ssl_ctx: ssl.SSLContext):
-    """Return (final_url, total_size, supports_range, resp_headers)."""
-    # Try HEAD first
-    try:
-        req = build_request(url, headers, method="HEAD")
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-            final_url = resp.geturl()
-            rh = resp.headers
-            cl = rh.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else -1
-            accept = (rh.get("Accept-Ranges") or "").lower()
-            supports_range = "bytes" in accept and total > 0
-            return final_url, total, supports_range, rh
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError):
-        pass
-
-    # Fallback: GET with Range: bytes=0-0
-    try:
-        req = build_request(url, headers, method="GET", byte_range=(0, 0))
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-            final_url = resp.geturl()
-            rh = resp.headers
-            if resp.status == 206:
-                cr = rh.get("Content-Range", "")
-                m = re.search(r"/(\d+)$", cr)
-                if m:
-                    return final_url, int(m.group(1)), True, rh
-            cl = rh.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else -1
-            return final_url, total, False, rh
-    except Exception as exc:
-        raise RuntimeError(f"Probe failed: {exc}") from exc
+        return min(100.0, self.downloaded / self.total * 100.0) if self.total > 0 else 0.0
 
 
 def make_segments(total: int, threads: int, min_chunk: int = 256 * 1024) -> List[Segment]:
@@ -317,37 +505,80 @@ def make_segments(total: int, threads: int, min_chunk: int = 256 * 1024) -> List
     return segs
 
 
-def save_state(state_path: Path, state: TaskState) -> None:
-    payload = {
-        "url": state.url,
-        "dest": str(state.dest),
-        "total": state.total,
-        "segments": [s.to_dict() for s in state.segments],
-    }
-    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(tmp, state_path)
+def save_state(state: TaskState, min_interval: float = 0.0) -> None:
+    """Write the resume file atomically; does nothing if the server cannot resume."""
+    path = state.state_path
+    if path is None or not state.supports_range:
+        return
+    if min_interval and time.monotonic() - state.last_save < min_interval:
+        return
+    with state.save_lock:
+        if min_interval and time.monotonic() - state.last_save < min_interval:
+            return
+        with state.lock:
+            payload = {
+                "url": state.url,
+                "dest": str(state.dest),
+                "total": state.total,
+                "etag": state.etag,
+                "modified": state.modified,
+                "segments": [s.to_dict() for s in state.segments],
+            }
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise FatalError(f"cannot write resume file: {exc}") from exc
+        state.last_save = time.monotonic()
 
 
-def load_state(state_path: Path, expected_url: str, expected_total: int) -> Optional[List[Segment]]:
-    if not state_path.exists():
+def read_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def same_resource(saved: dict, url: str, etag: str, modified: str) -> bool:
+    """Is the saved partial file the same remote file, maybe behind a renewed token?"""
+    s_etag, s_mod = str(saved.get("etag") or ""), str(saved.get("modified") or "")
+    saved_url = str(saved.get("url") or "")
+    if saved_url == url:
+        return same_version(s_etag, s_mod, etag, modified)
+    if saved_url.split("?")[0] != url.split("?")[0]:
+        return False
+    # The query changed: demand positive proof
+    return s_etag == etag if (s_etag or etag) else bool(modified) and s_mod == modified
+
+
+def load_segments(state: TaskState, part: Path) -> Optional[List[Segment]]:
+    saved = read_state(state.state_path) if state.state_path else {}
+    if saved.get("total") != state.total or not same_resource(saved, state.url, state.etag, state.modified):
         return None
     try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        if data.get("url") != expected_url:
+        segs = [Segment.from_dict(s) for s in saved["segments"]]
+        if part.stat().st_size != state.total:
             return None
-        if expected_total > 0 and data.get("total") != expected_total:
-            return None
-        segs = [Segment.from_dict(s) for s in data.get("segments", [])]
-        return segs if segs else None
-    except Exception:
+    except (OSError, KeyError, TypeError, ValueError):
         return None
+    # The segments must tile the file exactly, or the result would have holes
+    pos = 0
+    for s in sorted(segs, key=lambda s: s.start):
+        if s.start != pos or not 0 <= s.done <= s.length:
+            return None
+        pos = s.end + 1
+    return segs if pos == state.total else None
 
 
-def compute_sha256(path: Path) -> str:
+def compute_sha256(path: Path, stop: threading.Event) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        while not stop.is_set():
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
             h.update(chunk)
     return h.hexdigest()
 
@@ -391,216 +622,363 @@ def play_sound(sound_path: Optional[str] = None) -> None:
                 except Exception:
                     continue
     # Fallback terminal bell
-    try:
+    if sys.stdout.isatty():
         sys.stdout.write("\a")
         sys.stdout.flush()
-    except Exception:
-        pass
 
 
-def download_segment(
-    url: str,
-    part_path: Path,
-    seg: Segment,
-    headers: Dict[str, str],
-    timeout: float,
-    retries: int,
-    ssl_ctx: ssl.SSLContext,
-    state: TaskState,
-    state_path: Path,
-    state_save_lock: threading.Lock,
-    last_save: List[float],
-    limiter: RateLimiter,
-    stop_event: threading.Event,
-    use_range: bool,
-) -> None:
-    if seg.finished:
-        return
-    chunk_size = 64 * 1024
-    attempt = 0
+# ── Transfer engine ──────────────────────────────────────────────────────────
+class Transfer:
+    """Fetches one file's segments. A worker that runs out of work takes over
+    half of the largest unfinished segment, so a slow connection never holds up
+    the whole file."""
 
-    while True:
-        if stop_event.is_set():
+    def __init__(self, state: TaskState, remote: RemoteFile, part: Path, client: HttpClient,
+                 limiter: RateLimiter, stop: threading.Event):
+        self.state = state
+        self.remote = remote
+        self.part = part
+        self.client = client
+        self.limiter = limiter
+        self.stop = stop
+        self.abort = threading.Event()
+        self.failure: Optional[Exception] = None
+        self.url = remote.url
+        self.pending = deque(s for s in state.segments if not s.finished)
+        self.active = 0
+        self.chunk = CHUNK_SIZE
+        if limiter.rate:
+            self.chunk = max(4096, min(CHUNK_SIZE, limiter.rate // 8))
+
+    def halted(self) -> bool:
+        return self.stop.is_set() or self.abort.is_set()
+
+    def run(self, workers: int) -> None:
+        if not self.pending:
             return
+        self.active = workers if self.state.supports_range else 1
+        self.state.threads = self.active
+        pool = [threading.Thread(target=self._worker, daemon=True) for _ in range(self.active)]
+        for t in pool:
+            t.start()
+        deadline = None
+        for t in pool:
+            while t.is_alive():
+                t.join(0.1)
+                # A restart reuses the same file, so stragglers must really be gone
+                restarting = isinstance(self.failure, RestartError) and not self.stop.is_set()
+                if self.halted() and not restarting:
+                    deadline = deadline or time.monotonic() + STOP_GRACE
+                    if time.monotonic() > deadline:
+                        break
+        if self.failure and not self.stop.is_set():
+            raise self.failure
+
+    def _next_segment(self) -> Optional[Segment]:
+        with self.state.lock:
+            if self.pending:
+                return self.pending.popleft()
+            if self.state.supports_range:
+                big = max(self.state.segments, key=lambda s: s.length - s.done)
+                left = big.length - big.done
+                if left >= 2 * MIN_SPLIT:
+                    mid = big.start + big.done + left // 2
+                    new = Segment(len(self.state.segments), mid, big.end)
+                    big.end = mid - 1
+                    self.state.segments.append(new)
+                    return new
+            self.active -= 1
+            self.state.threads = max(1, self.active)
+            return None
+
+    def _hand_back(self, seg: Segment) -> bool:
+        """Retire this worker when the server refuses extra connections."""
+        with self.state.lock:
+            if self.active <= 1:
+                return False
+            self.active -= 1
+            self.state.threads = self.active
+            self.pending.append(seg)
+            return True
+
+    def _worker(self) -> None:
         try:
-            start_pos = seg.start + seg.done
-            byte_range = (start_pos, seg.end) if use_range else None
-            req = build_request(url, headers, method="GET", byte_range=byte_range)
-            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-                # If server ignored Range and returned 200, restart this single stream cleanly
-                if use_range and start_pos > 0 and resp.status == 200:
-                    if len(state.segments) > 1:
-                        raise RuntimeError("Server ignored Range header during segmented download")
-                    with state.lock:
-                        state.downloaded -= seg.done
-                        seg.done = 0
-                    start_pos = 0
-
-                mode = "r+b" if part_path.exists() else "wb"
-                with part_path.open(mode) as fh:
-                    if use_range or start_pos > 0:
-                        fh.seek(start_pos)
-                    while not stop_event.is_set():
-                        data = resp.read(chunk_size)
-                        if not data:
-                            break
-                        if seg.end >= 0:
-                            remaining = seg.length - seg.done
-                            if remaining <= 0:
-                                break
-                            if len(data) > remaining:
-                                data = data[:remaining]
-                        limiter.consume(len(data), stop_event)
-                        if stop_event.is_set():
-                            break
-                        fh.write(data)
-                        n = len(data)
-                        with state.lock:
-                            seg.done += n
-                            state.downloaded += n
-                        now = time.monotonic()
-                        if use_range and now - last_save[0] >= 1.0:
-                            with state_save_lock:
-                                if now - last_save[0] >= 1.0:
-                                    last_save[0] = now
-                                    save_state(state_path, state)
-                if stop_event.is_set():
+            while not self.halted():
+                seg = self._next_segment()
+                if seg is None or not self._fetch(seg):
                     return
-                if seg.end >= 0 and not seg.finished:
-                    raise RuntimeError(f"Short read on segment {seg.index} ({seg.done}/{seg.length})")
-                return
         except Exception as exc:
-            attempt += 1
-            if stop_event.is_set() or attempt > retries:
-                raise RuntimeError(f"{exc}") from exc
-            backoff = min(6.0, 0.7 * (2 ** (attempt - 1)))
-            stop_event.wait(backoff)
+            with self.state.lock:
+                if self.failure is None or isinstance(exc, RestartError):
+                    self.failure = exc
+            self.abort.set()
+
+    def _fetch(self, seg: Segment) -> bool:
+        """Finish one segment; False means this worker should retire."""
+        attempt = 0
+        while not self.halted():
+            before = seg.done
+            try:
+                self._stream(seg)
+                return True
+            except RestartError:
+                raise
+            except Exception as exc:
+                if self.halted():
+                    return False
+                if self.state.supports_range and seg.done - before >= 64 * 1024:
+                    attempt = 0      # a flaky link that still moves forward is fine
+                attempt += 1
+                refused = seg.done == before and (is_permanent(exc) or attempt >= 2)
+                if refused and not isinstance(exc, FatalError) and self._hand_back(seg):
+                    return False
+                if isinstance(exc, urllib.error.HTTPError) and self.url != self.state.url \
+                        and exc.code in (401, 403, 404, 410):
+                    self.url = self.state.url    # the redirect target expired; ask again
+                elif is_permanent(exc):
+                    raise
+                if attempt > self.client.retries:
+                    raise
+                self.stop.wait(retry_delay(exc, attempt))
+        return False
+
+    def _stream(self, seg: Segment) -> None:
+        state = self.state
+        ranged = state.supports_range
+        if not ranged:
+            # Without Range every attempt receives the file from byte 0
+            with state.lock:
+                seg.done = state.downloaded = 0
+        elif seg.finished:
+            return
+        pos = seg.start + seg.done
+        with self.client.open(self.url, state.url, pos if ranged else None, seg.end) as resp:
+            if ranged:
+                self._check_range(resp, pos)
+            else:
+                with state.lock:
+                    state.total = content_length(resp.headers)
+                    seg.end = state.total - 1 if state.total >= 0 else -1
+            # Unbuffered: a byte counted as done has really been handed to the OS
+            with self._open_part(ranged) as fh:
+                fh.seek(pos)
+                while not self.halted():
+                    data = resp.read1(self.chunk)
+                    if not data:
+                        break
+                    self.limiter.consume(len(data), self.stop)
+                    if self.halted():
+                        return
+                    if seg.end >= 0:
+                        data = data[:max(0, seg.length - seg.done)]
+                    self._write(fh, data)
+                    with state.lock:
+                        # Another worker may have taken the tail of this segment meanwhile
+                        n = min(len(data), seg.length - seg.done) if seg.end >= 0 else len(data)
+                        seg.done += n
+                        state.downloaded += n
+                    save_state(state, STATE_SAVE_INTERVAL)
+                    if seg.finished:
+                        return
+        if seg.end >= 0 and not seg.finished and not self.halted():
+            raise ConnectionError(f"connection closed early ({human_bytes(seg.done)} of {human_bytes(seg.length)})")
+
+    def _check_range(self, resp, pos: int) -> None:
+        h = resp.headers
+        if not same_version(self.remote.etag, self.remote.modified,
+                            h.get("ETag") or "", h.get("Last-Modified") or ""):
+            raise RestartError("file changed on the server", single_stream=False)
+        m = re.match(r"\s*bytes\s+(\d+)-\d+/(\d+|\*)", h.get("Content-Range") or "")
+        if resp.status != 206 or not m or int(m.group(1)) != pos:
+            raise RestartError("server ignored the Range header", single_stream=True)
+        if m.group(2) != "*" and int(m.group(2)) != self.state.total:
+            raise RestartError("file changed on the server", single_stream=False)
+
+    def _open_part(self, ranged: bool):
+        try:
+            return self.part.open("r+b" if ranged else "wb", buffering=0)
+        except OSError as exc:
+            raise FatalError(f"cannot write file: {exc}") from exc
+
+    @staticmethod
+    def _write(fh, data: bytes) -> None:
+        view = memoryview(data)
+        try:
+            while view:
+                view = view[fh.write(view):]
+        except OSError as exc:
+            raise FatalError(f"cannot write file: {exc}") from exc
 
 
-def run_task(
-    state: TaskState,
-    out_dir: Path,
-    explicit_output: Optional[str],
-    threads: int,
-    headers: Dict[str, str],
-    timeout: float,
-    retries: int,
-    ssl_ctx: ssl.SSLContext,
-    resume: bool,
-    skip_existing: bool,
-    limit_bps: int,
-    expected_sha256: Optional[str],
-    notify: bool,
-    series_mode: bool,
-    stop_event: threading.Event,
-) -> TaskState:
-    state.status = "probing"
-    state.host = urllib.parse.urlparse(state.url).netloc
-    state.started_at = time.monotonic()
+# ── One file, start to finish ────────────────────────────────────────────────
+@dataclass
+class Options:
+    out_dir: Path
+    output: Optional[str]
+    threads: int
+    resume: bool
+    skip_existing: bool
+    limit_bps: int
+    sha256: Optional[str]
+    notify: bool
+    series: bool
 
-    try:
-        final_url, total, supports_range, rh = probe_url(state.url, headers, timeout, ssl_ctx)
-        fname = sanitize_filename(explicit_output) if explicit_output else filename_from_headers_and_url(rh, final_url)
-        target_dir = out_dir
-        if series_mode:
-            sub = detect_series_subdir(fname)
-            if sub is not None:
-                target_dir = out_dir / sub
-        target_dir.mkdir(parents=True, exist_ok=True)
-        dest = target_dir / fname
-        state.dest = dest
-        state.total = total
-        state.supports_range = supports_range
-        state.host = urllib.parse.urlparse(final_url).netloc
 
-        if skip_existing and dest.exists() and (total <= 0 or dest.stat().st_size == total):
-            state.downloaded = dest.stat().st_size
-            state.status = "skipped"
-            state.finished_at = time.monotonic()
-            return state
+class DestinationRegistry:
+    """Gives every URL of this run its own path, so equal names never collide."""
 
-        part_path = dest.with_name(dest.name + ".part")
-        state_path = dest.with_name(dest.name + ".irdl.json")
+    def __init__(self, urls: List[str]):
+        self.urls = set(urls)
+        self.taken: Set[Path] = set()
+        self.lock = threading.Lock()
 
-        segs: Optional[List[Segment]] = None
-        if resume and supports_range and part_path.exists():
-            segs = load_state(state_path, state.url, total)
-            if segs:
-                state.resumed = True
+    def claim(self, wanted: Path, state: TaskState, skip_existing: bool) -> Path:
+        with self.lock:
+            free: Optional[Path] = None
+            n = 0
+            while True:
+                cand = wanted if n == 0 else wanted.with_name(f"{wanted.stem} ({n}){wanted.suffix}")
+                n += 1
+                if cand in self.taken:
+                    continue
+                saved = read_state(resume_path(cand))
+                if saved and (saved.get("url") == state.url
+                              or same_resource(saved, state.url, state.etag, state.modified)):
+                    free = cand      # our own unfinished download
+                    break
+                if skip_existing and already_complete(cand, state.total):
+                    free = cand
+                    break
+                if saved.get("url") in self.urls:
+                    continue         # belongs to another URL of this run
+                free = free or cand
+                if not cand.exists():
+                    break
+            self.taken.add(free)
+            return free
 
-        if segs is None:
-            segs = make_segments(total, threads if supports_range else 1)
-            if part_path.exists() and not state.resumed:
-                part_path.unlink(missing_ok=True)
-            if total > 0 and supports_range:
-                with part_path.open("wb") as fh:
-                    fh.truncate(total)
-            elif total == 0:
-                dest.write_bytes(b"")
-                state.status = "done"
-                state.finished_at = time.monotonic()
-                return state
 
+def resume_path(dest: Path) -> Path:
+    return dest.with_name(dest.name + ".irdl.json")
+
+
+def already_complete(path: Path, total: int) -> bool:
+    return path.is_file() and (total < 0 or path.stat().st_size == total)
+
+
+def pick_destination(state: TaskState, remote: RemoteFile, opts: Options) -> Path:
+    if opts.output:
+        given = Path(opts.output).expanduser()
+        base, name = opts.out_dir / given.parent, sanitize_filename(given.name)
+        group = opts.series and given.parent == Path(".")
+    else:
+        base, name, group = opts.out_dir, filename_from_response(remote.headers, remote.url), opts.series
+    sub = detect_series_subdir(name) if group else None
+    return (base / sub if sub else base) / name
+
+
+def check_disk_space(folder: Path, needed: int) -> None:
+    free = shutil.disk_usage(folder).free
+    if needed > free:
+        raise FatalError(f"not enough disk space: need {human_bytes(needed)}, {human_bytes(free)} free")
+
+
+def transfer_file(state: TaskState, remote: RemoteFile, part: Path, resume: bool,
+                  client: HttpClient, opts: Options, stop: threading.Event) -> None:
+    state.total = remote.total
+    state.etag, state.modified = remote.etag, remote.modified
+    state.supports_range = remote.ranges and remote.total > 0
+    state.host = urllib.parse.urlsplit(remote.url).netloc
+
+    segs = load_segments(state, part) if resume and state.supports_range else None
+    fresh = segs is None
+    if segs is None:
+        segs = make_segments(state.total, opts.threads if state.supports_range else 1, MIN_SEGMENT)
+    done = sum(s.done for s in segs)
+    check_disk_space(part.parent, max(0, state.total - done))
+    with state.lock:
         state.segments = segs
-        state.threads = len(segs)
-        state.downloaded = sum(s.done for s in segs)
-        state.status = "downloading"
+        state.downloaded = state.resumed_bytes = done
+    if fresh:
+        # Drop the old progress first: it must never describe the new, empty file
+        resume_path(state.dest).unlink(missing_ok=True)
+        with part.open("wb") as fh:
+            if state.supports_range:
+                fh.truncate(state.total)
+    save_state(state)
+    state.status = "downloading"
+    workers = min(opts.threads, max(1, (state.total - done) // MIN_SEGMENT))
+    try:
+        Transfer(state, remote, part, client, RateLimiter(opts.limit_bps), stop).run(workers)
+    finally:
+        save_state(state)
 
-        if supports_range:
-            save_state(state_path, state)
 
-        limiter = RateLimiter(limit_bps)
-        save_lock = threading.Lock()
-        last_save = [time.monotonic()]
+def run_task(state: TaskState, client: HttpClient, opts: Options,
+             registry: DestinationRegistry, stop: threading.Event) -> None:
+    state.status = "probing"
+    state.host = urllib.parse.urlsplit(state.url).netloc
+    state.started_at = time.monotonic()
+    try:
+        remote = probe(client, state.url, stop)
+        state.total, state.etag, state.modified = remote.total, remote.etag, remote.modified
+        wanted = pick_destination(state, remote, opts)
+        wanted.parent.mkdir(parents=True, exist_ok=True)
+        state.dest = registry.claim(wanted, state, opts.skip_existing)
+        if state.dest.is_dir():
+            raise FatalError("a folder with this name already exists")
+        if opts.skip_existing and already_complete(state.dest, state.total):
+            state.downloaded = state.dest.stat().st_size
+            state.status = "skipped"
+            return
 
-        if len(segs) == 1:
-            download_segment(
-                final_url, part_path, segs[0], headers, timeout, retries, ssl_ctx,
-                state, state_path, save_lock, last_save, limiter, stop_event, supports_range,
-            )
-        else:
-            with ThreadPoolExecutor(max_workers=len(segs)) as pool:
-                futs = [
-                    pool.submit(
-                        download_segment,
-                        final_url, part_path, s, headers, timeout, retries, ssl_ctx,
-                        state, state_path, save_lock, last_save, limiter, stop_event, True,
-                    )
-                    for s in segs
-                ]
-                for fut in as_completed(futs):
-                    fut.result()
-
-        if stop_event.is_set():
-            if supports_range:
-                save_state(state_path, state)
+        part = state.dest.with_name(state.dest.name + ".part")
+        state.state_path = resume_path(state.dest)
+        resume = opts.resume
+        for restarts in range(4):
+            try:
+                transfer_file(state, remote, part, resume, client, opts, stop)
+                break
+            except RestartError as exc:
+                if restarts == 3:
+                    raise
+                resume = False
+                if exc.single_stream:
+                    remote.ranges = False
+                else:
+                    remote = probe(client, state.url, stop)
+        if stop.is_set():
             state.status = "paused"
-            state.finished_at = time.monotonic()
-            return state
+            return
 
-        if expected_sha256:
+        if opts.sha256:
             state.status = "verifying"
-            digest = compute_sha256(part_path)
-            if digest.lower() != expected_sha256.lower().strip():
-                raise RuntimeError(f"SHA-256 mismatch (got {digest[:12]}…)")
+            digest = compute_sha256(part, stop)
+            if stop.is_set():
+                state.status = "paused"
+                return
+            if digest != opts.sha256:
+                # Keeping it would make every later run "resume" the same bad file
+                part.unlink(missing_ok=True)
+                state.state_path.unlink(missing_ok=True)
+                raise FatalError(f"SHA-256 mismatch (got {digest[:12]}…), bad file removed")
 
-        os.replace(part_path, dest)
-        state_path.unlink(missing_ok=True)
+        os.replace(part, state.dest)
+        state.state_path.unlink(missing_ok=True)
+        state.update_average(time.monotonic())
         state.status = "done"
-        state.finished_at = time.monotonic()
-        elapsed = max(0.05, state.finished_at - state.started_at)
-        state.avg_speed = state.downloaded / elapsed
-        if notify:
-            send_notify("Download complete", f"{dest.name} · {human_bytes(state.downloaded)}")
-        return state
-
+        if opts.notify:
+            send_notify("Download complete", f"{state.dest.name} · {human_bytes(state.downloaded)}")
     except Exception as exc:
+        if stop.is_set():
+            state.status = "paused"
+            return
+        state.error = describe_error(exc)
         state.status = "error"
-        state.error = str(exc)
+        if opts.notify:
+            send_notify("Download failed", f"{state.dest.name}: {state.error}")
+    finally:
         state.finished_at = time.monotonic()
-        if notify:
-            send_notify("Download failed", f"{state.dest.name if state.dest else state.url}: {exc}")
-        return state
 
 
 # ── Red Protocol Live Renderer ───────────────────────────────────────────────
@@ -633,205 +1011,169 @@ def make_bar(pct: float, width: int, done: bool = False) -> str:
     return fill + head + c(C_TRACK, "─" * empty)
 
 
-def make_seg_strip(segs: List[Segment]) -> str:
-    if len(segs) <= 1:
-        return ""
-    out = []
+def make_seg_strip(segs: List[Segment], total: int, cells: int) -> str:
+    """Map of the file: each cell is an equal slice, filled as its bytes arrive."""
+    size = total / cells
+    got = [0.0] * cells
     for s in segs:
-        if s.finished:
+        end = s.start + s.done
+        i = int(s.start / size)
+        while i < cells and i * size < end:
+            got[i] += max(0.0, min(end, (i + 1) * size) - max(s.start, i * size))
+            i += 1
+    out = []
+    for g in got:
+        if g >= size - 1:
             out.append(c(C_GREEN, "■"))
-        elif s.done > 0:
+        elif g > 0:
             out.append(c(C_CYAN, "▪"))
         else:
             out.append(c(C_TRACK, "▫"))
-    return " ".join(out)
+    return "".join(out)
 
 
-def render_dashboard(states: List[TaskState], cols: int, start_time: float, frame: int) -> List[str]:
-    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    spin = spinner[frame % len(spinner)]
-    box_w = max(56, min(cols, 108))
-    inner_w = box_w - 4
+def box_row(left: str, right: str, inner_w: int) -> str:
+    right = clip_ansi(right, inner_w)
+    left = clip_ansi(left, max(0, inner_w - text_width(right) - (1 if right else 0)))
+    pad = inner_w - text_width(left) - text_width(right)
+    return c(C_BORDER, "│ ") + left + " " * pad + right + c(C_BORDER, " │")
 
-    done_n = sum(1 for s in states if s.status in ("done", "skipped"))
-    err_n = sum(1 for s in states if s.status == "error")
-    total_spd = sum(s.speed for s in states if s.status == "downloading")
-    elapsed = time.monotonic() - start_time
 
-    title = f"IR-MB DL v{VERSION} "
-    icon_prefix = "󰇚 "
-    if total_spd > 0:
-        meta_plain = f" {human_bytes(total_spd)}/s · {done_n}/{len(states)} "
-        meta_col = f" {c(BOLD + C_GREEN, human_bytes(total_spd) + '/s')}{c(C_MUTED, ' · ')}{c(C_CYAN, f'{done_n}/{len(states)}')} "
+def bar_row(label: str, pct: float, stats: List[str], inner_w: int, done: bool = False) -> str:
+    """Progress bar plus stats; drops the least important stats when space is tight."""
+    stats = list(stats)
+    while len(stats) > 1 and text_width(label + "  ".join(stats)) + 12 > inner_w:
+        stats.pop()
+    text = "  ".join(stats)
+    bar_w = inner_w - text_width(label) - text_width(text) - 2
+    if bar_w < 10:
+        return box_row(label + text, "", inner_w)
+    return box_row(f"{label}{make_bar(pct, bar_w, done)}  {text}", "", inner_w)
+
+
+def size_text(done: int, total: int) -> str:
+    if total <= 0:
+        return c(C_TEXT, human_bytes(done))
+    return c(C_TEXT, human_bytes(done)) + c(C_MUTED, "/") + c(C_CYAN, human_bytes(total))
+
+
+def render_task(st: TaskState, inner_w: int, frame: int, spin: str, compact: bool) -> List[str]:
+    with st.lock:
+        status, dl, tot, spd, pct, eta = st.status, st.downloaded, st.total, st.speed, st.pct(), st.eta()
+        segs = [Segment(s.index, s.start, s.end, s.done) for s in st.segments]
+    name = st.dest.name
+
+    def line(icon: str, icon_col: str, name_col: str, right: str) -> str:
+        room = max(8, inner_w - text_width(right) - 3)
+        return box_row(f"{c(icon_col, icon)} {c(name_col, truncate_middle(name, room))}", right, inner_w)
+
+    if status == "done":
+        dur = human_time(max(0.05, st.finished_at - st.started_at))
+        right = c(C_CYAN, human_bytes(dl)) + c(C_MUTED, " · ") + c(C_GREEN, f"{human_bytes(st.avg_speed)}/s")
+        return [line("✔", C_GREEN, C_TEXT, right + c(C_MUTED, f" · {dur}"))]
+    if status == "skipped":
+        return [line("↷", C_AMBER, C_MUTED, c(C_MUTED, f"skipped · {human_bytes(dl)}"))]
+    if status == "paused":
+        return [line("⏸", C_AMBER, C_TEXT, c(C_AMBER, pause_text(st)))]
+    if status == "error":
+        return [line("✖", C_RED, C_TEXT, c(C_RED, truncate_middle(st.error or "error", max(12, inner_w // 2))))]
+    if status == "queued":
+        return [line("·", C_MUTED, C_MUTED, c(C_MUTED, "queued"))]
+    if status in ("probing", "verifying"):
+        return [line(spin, C_CYAN, C_TEXT, c(C_CYAN, "probing…" if status == "probing" else "sha256…"))]
+
+    speed = c(BOLD + C_GREEN, f"{human_bytes(spd)}/s")
+    percent = c(BOLD + C_CYAN, f"{pct:5.1f}%")
+    if compact:
+        return [line(spin, C_CYAN, BOLD + C_TEXT, f"{percent}  {speed}" if tot > 0 else speed)]
+    tags = ([f"{st.threads}x"] if st.threads > 1 else []) + (["resumed"] if st.resumed_bytes else [])
+    lines = [line(spin, C_CYAN, BOLD + C_TEXT, c(C_CYAN, " · ".join(tags)) if tags else "")]
+    if tot > 0:
+        stats = [percent, speed, size_text(dl, tot), c(C_AMBER, f"ETA {human_time(eta)}")]
+        lines.append(bar_row("", pct, stats, inner_w))
     else:
-        meta_plain = f" {done_n}/{len(states)} "
-        meta_col = c(C_CYAN, meta_plain)
-    left_seg = f" {icon_prefix}"
-    dash_len = max(2, box_w - 2 - 1 - len(left_seg) - len(title) - len(meta_plain))
-    top = (
-        c(C_BORDER, "╭─")
-        + c(C_CYAN, left_seg)
-        + c(BOLD + C_GREEN, title)
-        + c(C_BORDER, "─" * dash_len)
-        + meta_col
-        + c(C_BORDER, "╮")
-    )
-
-    lines = [top]
-    for i, st in enumerate(states):
-        if i > 0 and len(states) <= 6:
-            prev_active = states[i - 1].status == "downloading"
-            cur_active = st.status == "downloading"
-            if prev_active or cur_active:
-                lines.append(c(C_BORDER, "│ ") + " " * inner_w + c(C_BORDER, " │"))
-        with st.lock:
-            status = st.status
-            name = st.dest.name if st.dest and st.dest.name else os.path.basename(urllib.parse.urlparse(st.url).path) or st.url
-            pct = st.pct()
-            dl = st.downloaded
-            tot = st.total
-            spd = st.speed
-            avg = st.avg_speed
-            eta = st.eta()
-            thr = st.threads
-            segs = list(st.segments)
-            err = st.error
-            resumed = st.resumed
-
-        if status == "done":
-            dur = max(0.05, st.finished_at - st.started_at)
-            right_plain = f"{human_bytes(dl)} · {human_bytes(avg)}/s · {human_time(dur)}"
-            right_col = (
-                c(C_CYAN, human_bytes(dl))
-                + c(C_MUTED, " · ")
-                + c(C_GREEN, f"{human_bytes(avg)}/s")
-                + c(C_MUTED, f" · {human_time(dur)}")
-            )
-            left_max = max(16, inner_w - len(right_plain) - 4)
-            fn = truncate_middle(name, left_max)
-            row = f"{c(C_GREEN, '✔')} {c(C_TEXT, fn)}"
-            pad = max(1, inner_w - len(strip_ansi(row)) - len(right_plain))
-            lines.append(c(C_BORDER, "│ ") + row + " " * pad + right_col + c(C_BORDER, " │"))
-        elif status == "skipped":
-            right = f"skipped · {human_bytes(dl)}"
-            fn = truncate_middle(name, max(16, inner_w - len(right) - 4))
-            row = f"{c(C_AMBER, '↷')} {c(C_MUTED, fn)}"
-            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
-            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_MUTED, right) + c(C_BORDER, " │"))
-        elif status == "paused":
-            right = f"paused · {pct:4.1f}% · {human_bytes(dl)}"
-            fn = truncate_middle(name, max(16, inner_w - len(right) - 4))
-            row = f"{c(C_AMBER, '⏸')} {c(C_TEXT, fn)}"
-            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
-            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_AMBER, right) + c(C_BORDER, " │"))
-        elif status == "error":
-            right = truncate_middle(err or "error", max(18, inner_w // 2))
-            fn = truncate_middle(name, max(14, inner_w - len(right) - 5))
-            row = f"{c(C_RED, '✖')} {c(C_TEXT, fn)}"
-            pad = max(1, inner_w - len(strip_ansi(row)) - len(right))
-            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_RED, right) + c(C_BORDER, " │"))
-        elif status == "queued":
-            fn = truncate_middle(name, max(18, inner_w - 14))
-            row = f"{c(C_MUTED, '·')} {c(C_MUTED, fn)}"
-            pad = max(1, inner_w - len(strip_ansi(row)) - 6)
-            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_MUTED, "queued") + c(C_BORDER, " │"))
-        elif status in ("probing", "verifying"):
-            tag = "probing…" if status == "probing" else "sha256…"
-            fn = truncate_middle(name, max(18, inner_w - len(tag) - 5))
-            row = f"{c(C_CYAN, spin)} {c(C_TEXT, fn)}"
-            pad = max(1, inner_w - len(strip_ansi(row)) - len(tag))
-            lines.append(c(C_BORDER, "│ ") + row + " " * pad + c(C_CYAN, tag) + c(C_BORDER, " │"))
-        else:
-            # Active download: crisp header + gradient bar + colored metrics
-            tag_parts = []
-            if thr > 1:
-                tag_parts.append(f"{thr}x")
-            if resumed:
-                tag_parts.append("resumed")
-            tag_plain = " · ".join(tag_parts)
-            tag_col = c(C_CYAN, tag_plain) if tag_plain else ""
-            fn = truncate_middle(name, max(18, inner_w - len(tag_plain) - 5))
-            row1 = f"{c(C_CYAN, spin)} {c(BOLD + C_TEXT, fn)}"
-            pad1 = max(1, inner_w - len(strip_ansi(row1)) - len(tag_plain))
-            lines.append(c(C_BORDER, "│ ") + row1 + " " * pad1 + tag_col + c(C_BORDER, " │"))
-
-            if tot > 0:
-                sz_plain = f"{human_bytes(dl)}/{human_bytes(tot)}"
-                sz_col = c(C_TEXT, human_bytes(dl)) + c(C_MUTED, "/") + c(C_CYAN, human_bytes(tot))
-                stats_plain = f"{pct:5.1f}%  {sz_plain}  {human_bytes(spd)}/s  ETA {human_time(eta)}"
-                stats_col = (
-                    c(BOLD + C_CYAN, f"{pct:5.1f}%")
-                    + "  "
-                    + sz_col
-                    + "  "
-                    + c(BOLD + C_GREEN, f"{human_bytes(spd)}/s")
-                    + "  "
-                    + c(C_AMBER, f"ETA {human_time(eta)}")
-                )
-            else:
-                sz_plain = human_bytes(dl)
-                stats_plain = f"{sz_plain}  {human_bytes(spd)}/s"
-                stats_col = c(C_TEXT, sz_plain) + "  " + c(BOLD + C_GREEN, f"{human_bytes(spd)}/s")
-
-            bar_w = max(14, inner_w - len(stats_plain) - 2)
-            bar = make_bar(pct if tot > 0 else ((frame * 7) % 100), bar_w)
-            row2 = f"{bar}  {stats_col}"
-            pad2 = max(0, inner_w - len(strip_ansi(row2)))
-            lines.append(c(C_BORDER, "│ ") + row2 + " " * pad2 + c(C_BORDER, " │"))
-
-            if len(segs) > 1:
-                strip = make_seg_strip(segs)
-                host_str = truncate_middle(st.host, max(12, inner_w - len(strip_ansi(strip)) - 6))
-                row3 = f"{c(C_MUTED, 'seg ')} {strip}"
-                pad3 = max(1, inner_w - len(strip_ansi(row3)) - len(host_str))
-                lines.append(c(C_BORDER, "│ ") + row3 + " " * pad3 + c(C_MUTED, host_str) + c(C_BORDER, " │"))
-
-    if len(states) > 1:
-        sum_dl = sum(s.downloaded for s in states)
-        known_totals = all(s.total > 0 for s in states)
-        sum_tot = sum(s.total for s in states) if known_totals else -1
-        all_done = done_n == len(states)
-        tot_pct = min(100.0, (sum_dl / sum_tot) * 100.0) if sum_tot > 0 else (100.0 if all_done else 0.0)
-        lines.append(c(C_BORDER, "├" + "─" * (box_w - 2) + "┤"))
-        if sum_tot > 0:
-            sz_p = f"{human_bytes(sum_dl)}/{human_bytes(sum_tot)}"
-            sz_c = c(C_TEXT, human_bytes(sum_dl)) + c(C_MUTED, "/") + c(C_CYAN, human_bytes(sum_tot))
-            stats_plain = f"{tot_pct:5.1f}%  {sz_p}  {done_n}/{len(states)}"
-            stats_col = c(BOLD + C_CYAN, f"{tot_pct:5.1f}%") + "  " + sz_c + "  " + c(C_AMBER, f"{done_n}/{len(states)}")
-        else:
-            sz_p = human_bytes(sum_dl)
-            stats_plain = f"{sz_p}  {done_n}/{len(states)}"
-            stats_col = c(C_TEXT, sz_p) + "  " + c(C_AMBER, f"{done_n}/{len(states)}")
-        if total_spd > 0:
-            stats_plain += f"  {human_bytes(total_spd)}/s"
-            stats_col += "  " + c(BOLD + C_GREEN, f"{human_bytes(total_spd)}/s")
-        label = c(BOLD + C_GREEN, "Total ")
-        bar_w = max(10, inner_w - len(strip_ansi(label)) - len(stats_plain) - 2)
-        bar_t = make_bar(tot_pct, bar_w, done=all_done)
-        row_t = f"{label}{bar_t}  {stats_col}"
-        pad_t = max(0, inner_w - len(strip_ansi(row_t)))
-        lines.append(c(C_BORDER, "│ ") + row_t + " " * pad_t + c(C_BORDER, " │"))
-
-    foot = f" elapsed {human_time(elapsed)} "
-    if err_n:
-        foot = f" {err_n} failed · elapsed {human_time(elapsed)} "
-    fdash = max(2, box_w - 2 - len(foot))
-    lines.append(c(C_BORDER, "╰" + "─" * fdash) + c(C_MUTED if not err_n else C_RED, foot) + c(C_BORDER, "╯"))
+        lines.append(bar_row("", (frame * 7) % 100, [size_text(dl, tot), speed], inner_w))
+    if len(segs) > 1 and tot > 0:
+        cells = min(32, max(8, inner_w // 3))
+        host = c(C_MUTED, truncate_middle(st.host, max(8, inner_w - cells - 6)))
+        lines.append(box_row(c(C_MUTED, "seg ") + make_seg_strip(segs, tot, cells), host, inner_w))
     return lines
 
 
+def pause_text(st: TaskState) -> str:
+    if st.supports_range and st.state_path:
+        return f"paused · {st.pct():.1f}% · {human_bytes(st.downloaded)}"
+    return "stopped · server cannot resume" if st.downloaded else "stopped"
+
+
+def render_dashboard(states: List[TaskState], cols: int, start_time: float, frame: int,
+                     max_rows: Optional[int] = None) -> List[str]:
+    """Build the dashboard; with `max_rows` it never grows taller than the terminal."""
+    spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame % 10]
+    box_w = max(24, min(cols, 108))
+    inner_w = box_w - 4
+    status = [s.status for s in states]
+    done_n = status.count("done") + status.count("skipped")
+    err_n = status.count("error")
+    total_spd = sum(s.speed for s in states if s.status == "downloading")
+    counter = f"{done_n}/{len(states)}"
+
+    title = c(C_CYAN, " 󰇚 ") + c(BOLD + C_GREEN, f"IR-MB DL v{VERSION} ")
+    meta = f" {c(C_CYAN, counter)} "
+    if total_spd > 0:
+        meta = f" {c(BOLD + C_GREEN, human_bytes(total_spd) + '/s')}{c(C_MUTED, ' · ')}{c(C_CYAN, counter)} "
+    if text_width(title + meta) + 4 > box_w:
+        meta = ""
+    title = clip_ansi(title, box_w - 4)
+    dash = box_w - 3 - text_width(title) - text_width(meta)
+    top = c(C_BORDER, "╭─") + title + c(C_BORDER, "─" * dash) + meta + c(C_BORDER, "╮")
+
+    tail: List[str] = []
+    if len(states) > 1:
+        sum_dl = sum(s.downloaded for s in states)
+        known = all(s.total >= 0 for s in states)
+        sum_tot = sum(s.total for s in states) if known else -1
+        all_done = done_n == len(states)
+        pct = min(100.0, sum_dl / sum_tot * 100.0) if sum_tot > 0 else (100.0 if all_done else 0.0)
+        stats = [c(BOLD + C_CYAN, f"{pct:5.1f}%")] if sum_tot > 0 else []
+        stats += [size_text(sum_dl, sum_tot), c(C_AMBER, counter)]
+        tail.append(c(C_BORDER, "├" + "─" * (box_w - 2) + "┤"))
+        tail.append(bar_row(c(BOLD + C_GREEN, "Total "), pct, stats, inner_w, all_done))
+    foot = f" elapsed {human_time(time.monotonic() - start_time)} "
+    if err_n:
+        foot = f" {err_n} failed ·{foot}"
+    foot = take_width(foot, box_w - 2)
+    tail.append(c(C_BORDER, "╰" + "─" * (box_w - 2 - len(foot))) + c(C_RED if err_n else C_MUTED, foot) + c(C_BORDER, "╯"))
+
+    room = max_rows - 1 - len(tail) if max_rows else None
+    for compact in (False, True):
+        body: List[str] = []
+        for i, st in enumerate(states):
+            if i and not compact and len(states) <= 6 and "downloading" in status[i - 1:i + 1]:
+                body.append(box_row("", "", inner_w))
+            body += render_task(st, inner_w, frame, spin, compact)
+        if room is None or len(body) <= room:
+            return [top] + body + tail
+
+    # Still too tall: running files first, then failures, waiting and finished ones
+    rank = {"downloading": 0, "probing": 0, "verifying": 0, "error": 1, "paused": 1, "queued": 2}
+    keep = max(0, room - 1)
+    order = sorted(range(len(states)), key=lambda i: rank.get(status[i], 3))[:keep]
+    body = [render_task(states[i], inner_w, frame, spin, True)[0] for i in sorted(order)]
+    body.append(box_row(c(C_MUTED, f"… {len(states) - keep} more"), "", inner_w))
+    return ([top] + body + tail)[:max_rows]
+
+
+# ── Command line ─────────────────────────────────────────────────────────────
 def load_urls(args: argparse.Namespace) -> List[str]:
-    urls: List[str] = list(args.urls)
+    raw: List[str] = list(args.urls)
     if args.input:
-        p = Path(args.input).expanduser()
-        if not p.exists():
-            print(f"Error: input file not found: {p}", file=sys.stderr)
-            sys.exit(1)
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                urls.append(line)
-    return urls
+        try:
+            text = Path(args.input).expanduser().read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"cannot read input file: {exc}") from exc
+        raw += [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    return list(dict.fromkeys(normalize_url(u) for u in raw))
 
 
 def parse_headers(args: argparse.Namespace) -> Dict[str, str]:
@@ -839,10 +1181,23 @@ def parse_headers(args: argparse.Namespace) -> Dict[str, str]:
     if args.referer:
         headers["Referer"] = args.referer
     for h in args.header or []:
-        if ":" in h:
-            k, v = h.split(":", 1)
-            headers[k.strip()] = v.strip()
+        name, sep, value = h.partition(":")
+        if not sep or not name.strip():
+            raise ValueError(f"invalid header {h!r} (use 'Name: value')")
+        headers[name.strip()] = value.strip()
     return headers
+
+
+def print_summary(states: List[TaskState]) -> None:
+    for st in states:
+        if st.status == "done":
+            print(f"OK   {st.dest} ({human_bytes(st.downloaded)}, {human_bytes(st.avg_speed)}/s)")
+        elif st.status == "skipped":
+            print(f"SKIP {st.dest} ({human_bytes(st.downloaded)})")
+        elif st.status == "paused":
+            print(f"STOP {st.dest} ({pause_text(st)})")
+        elif st.status == "queued":
+            print(f"STOP {st.dest} (not started)")
 
 
 def main() -> int:
@@ -854,17 +1209,17 @@ def main() -> int:
     )
     parser.add_argument("urls", nargs="*", help="One or more HTTP/HTTPS URLs to download")
     parser.add_argument("-i", "--input", help="Read URLs from a text file (one per line)")
-    parser.add_argument("-o", "--output", help="Custom output filename (single URL only)")
+    parser.add_argument("-o", "--output", help="Output file name or path, relative to --dir (single URL only)")
     parser.add_argument("-d", "--dir", default=".", help="Output directory (default: current dir)")
     parser.add_argument("-x", "--threads", type=int, default=4, help="Parallel segments per file (1-16, default: 4)")
     parser.add_argument("-j", "--jobs", type=int, default=2, help="Concurrent file downloads (default: 2)")
-    parser.add_argument("-r", "--retries", type=int, default=3, help="Retries per segment (default: 3)")
+    parser.add_argument("-r", "--retries", type=int, default=3, help="Consecutive failed attempts allowed per segment (default: 3)")
     parser.add_argument("-t", "--timeout", type=float, default=25.0, help="Socket timeout in seconds (default: 25)")
     parser.add_argument("-H", "--header", action="append", help="Custom header, e.g. 'Authorization: Bearer ...'")
     parser.add_argument("-e", "--referer", help="HTTP Referer header")
     parser.add_argument("-A", "--user-agent", help="Custom User-Agent")
     parser.add_argument("--limit", type=parse_size, default=0, help="Speed limit per file, e.g. 500K, 2M")
-    parser.add_argument("--sha256", help="Verify SHA-256 checksum after download (single URL only)")
+    parser.add_argument("--sha256", type=parse_sha256, help="Verify SHA-256 checksum after download (single URL only)")
     parser.add_argument("--no-resume", action="store_true", help="Disable resuming partial downloads")
     parser.add_argument("--skip-existing", action="store_true", help="Skip files that already exist with matching size")
     parser.add_argument("--series", action="store_true", help="Auto-group episodes into '<Series>/Season XX/' folders")
@@ -880,95 +1235,98 @@ def main() -> int:
     USE_TTY = sys.stdout.isatty() and not args.plain
     USE_COLOR = (not args.no_color) and sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
-    urls = load_urls(args)
+    try:
+        urls = load_urls(args)
+        headers = parse_headers(args)
+        if len(urls) > 1 and args.output:
+            raise ValueError("-o/--output can only be used with a single URL")
+        if len(urls) > 1 and args.sha256:
+            raise ValueError("--sha256 can only be used with a single URL")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if not urls:
         parser.print_help()
         return 1
 
-    if args.output and len(urls) > 1:
-        print("Error: -o/--output can only be used with a single URL", file=sys.stderr)
-        return 1
-    if args.sha256 and len(urls) > 1:
-        print("Error: --sha256 can only be used with a single URL", file=sys.stderr)
-        return 1
+    opts = Options(
+        out_dir=Path(args.dir).expanduser(),
+        output=args.output,
+        threads=max(1, min(16, args.threads)),
+        resume=not args.no_resume,
+        skip_existing=args.skip_existing,
+        limit_bps=args.limit,
+        sha256=args.sha256,
+        notify=args.notify,
+        series=args.series,
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=make_ssl_context(args.insecure)), SafeRedirectHandler())
+    client = HttpClient(opener, headers, args.timeout, max(0, args.retries))
+    registry = DestinationRegistry(urls)
+    states = [TaskState(url=u, dest=opts.out_dir / filename_from_url(u)) for u in urls]
+    queue = deque(states)
+    stop = threading.Event()
 
-    threads = max(1, min(16, args.threads))
-    jobs = max(1, min(8, args.jobs))
-    out_dir = Path(args.dir).expanduser()
-    headers = parse_headers(args)
-    ssl_ctx = make_ssl_context(args.insecure)
+    def handle_stop(_sig, _frame):
+        if stop.is_set():            # second Ctrl+C: leave right now
+            if USE_TTY:
+                os.write(1, b"\033[?25h\n")
+            os._exit(130)
+        stop.set()
 
-    stop_event = threading.Event()
-    states = [TaskState(url=u, dest=out_dir / sanitize_filename(os.path.basename(urllib.parse.urlparse(u).path) or "download.bin")) for u in urls]
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handle_stop)
 
-    def handle_sigint(_sig, _frame):
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, handle_sigint)
+    def worker() -> None:
+        while not stop.is_set():
+            try:
+                st = queue.popleft()
+            except IndexError:
+                return
+            run_task(st, client, opts, registry, stop)
 
     start_time = time.monotonic()
-
-    def worker(idx: int) -> TaskState:
-        st = states[idx]
-        return run_task(
-            state=st,
-            out_dir=out_dir,
-            explicit_output=args.output if len(urls) == 1 else None,
-            threads=threads,
-            headers=headers,
-            timeout=args.timeout,
-            retries=args.retries,
-            ssl_ctx=ssl_ctx,
-            resume=not args.no_resume,
-            skip_existing=args.skip_existing,
-            limit_bps=args.limit,
-            expected_sha256=args.sha256 if len(urls) == 1 else None,
-            notify=args.notify,
-            series_mode=args.series,
-            stop_event=stop_event,
-        )
-
     prev_lines = 0
     frame = 0
 
     def draw(final: bool = False) -> None:
         nonlocal prev_lines, frame
-        if not USE_TTY:
-            return
-        cols = shutil.get_terminal_size((80, 24)).columns
-        lines = render_dashboard(states, cols, start_time, frame)
+        size = shutil.get_terminal_size((80, 24))
+        lines = render_dashboard(states, size.columns, start_time, frame,
+                                 None if final else max(4, size.lines - 1))
         frame += 1
-        if prev_lines > 0:
-            sys.stdout.write(f"\033[{prev_lines}F")
-        for line in lines:
-            sys.stdout.write("\033[2K" + line + "\n")
-        if prev_lines > len(lines):
-            for _ in range(prev_lines - len(lines)):
-                sys.stdout.write("\033[2K\n")
-            sys.stdout.write(f"\033[{prev_lines - len(lines)}F")
+        up = f"\033[{prev_lines}F" if prev_lines else ""
+        sys.stdout.write(up + "".join(f"{ln}\033[K\n" for ln in lines) + "\033[J")
         sys.stdout.flush()
         prev_lines = len(lines)
 
+    # Daemon threads: a socket stuck in the kernel cannot keep the program alive
+    pool = [threading.Thread(target=worker, daemon=True)
+            for _ in range(min(max(1, min(8, args.jobs)), len(urls)))]
     if USE_TTY:
         sys.stdout.write("\033[?25l")
-        sys.stdout.flush()
-
     try:
-        with ThreadPoolExecutor(max_workers=min(jobs, len(urls))) as pool:
-            futs = [pool.submit(worker, i) for i in range(len(urls))]
-            while True:
-                now = time.monotonic()
-                for st in states:
-                    if st.status == "downloading":
-                        with st.lock:
-                            st.update_speed(now)
-                if USE_TTY:
-                    draw()
-                if all(f.done() for f in futs):
+        for t in pool:
+            t.start()
+        deadline = None
+        while any(t.is_alive() for t in pool):
+            now = time.monotonic()
+            for st in states:
+                if st.status == "downloading":
+                    with st.lock:
+                        st.update_speed(now)
+            if USE_TTY:
+                draw()
+            if stop.is_set():
+                deadline = deadline or now + STOP_GRACE + 1.0
+                if now > deadline:
                     break
-                time.sleep(0.12)
-            for f in futs:
-                f.result()
+            time.sleep(0.12)
+        for st in states:
+            if st.status in ("probing", "downloading", "verifying"):
+                st.status = "paused"
         if USE_TTY:
             draw(final=True)
     finally:
@@ -977,17 +1335,13 @@ def main() -> int:
             sys.stdout.flush()
 
     if not USE_TTY:
-        for st in states:
-            if st.status == "done":
-                print(f"OK   {st.dest} ({human_bytes(st.downloaded)}, {human_bytes(st.avg_speed)}/s)")
-            elif st.status == "skipped":
-                print(f"SKIP {st.dest} ({human_bytes(st.downloaded)})")
-            elif st.status == "paused":
-                print(f"STOP {st.dest} ({st.pct():.1f}% saved for resume)")
-            else:
-                print(f"ERR  {st.dest}: {st.error}", file=sys.stderr)
+        print_summary(states)
+    sys.stdout.flush()
+    for st in states:
+        if st.status == "error":     # in full: the dashboard shortens long messages
+            print(f"ERR  {st.dest}: {st.error}", file=sys.stderr)
 
-    if stop_event.is_set():
+    if stop.is_set():
         return 130
     if not args.no_sound and any(s.status == "done" for s in states):
         play_sound(args.sound)
